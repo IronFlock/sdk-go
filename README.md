@@ -731,9 +731,9 @@ _, err = weather.SubscribeToTable(ctx, "forecasts", func(ev *ironflock.Event) { 
 
 | Method | Description |
 |--------|-------------|
-| `ConnectToApp(ctx, app, opts ...ConnectToAppOptions) (*ConsumedApp, error)` | Opens (or returns the cached) read-only handle. `Stage` selects `"dev"`/`"prod"` (default: this app's stage); `OnError` is called when an open handle is later denied for good (e.g. the grant was revoked) |
+| `ConnectToApp(ctx, app, opts ...ConnectToAppOptions) (*ConsumedApp, error)` | Opens (or returns the cached) read-only handle. `Stage` selects `"dev"`/`"prod"` (default: the stage the provider names, `ReadStage` — `prod` for `alarms` — and otherwise this app's stage); `OnError` is called when an open handle is later denied for good (e.g. the grant was revoked) |
 | `ListConsumableApps(ctx) ([]ConsumedAppInfo, error)` | Lists every non-private provider and its catalog without connecting (wildcard consumers) |
-| `ConnectToAllApps(ctx, opts ...ConnectToAllAppsOptions) ([]*ConsumedApp, error)` | Opens every provider with a data backend for the stage (wildcard consumers). Failures go to `OnError` unless `StopOnError` is set |
+| `ConnectToAllApps(ctx, opts ...ConnectToAllAppsOptions) ([]*ConsumedApp, error)` | Opens every provider with a data backend for the stage (wildcard consumers); without `Stage`, a provider that names its `ReadStage` on that stage. Failures go to `OnError` unless `StopOnError` is set |
 | `(*ConsumedApp).GetHistory`, `GetSeriesHistory`, `SubscribeToTable` | As for your own tables (series: tables only). `SubscribeToTable` delivers bulk-inserted rows one at a time and, after a reconnect, the rows stored while the connection was down, exactly like `SubscribeToTable` on your own app. There is no `RefreshTransform` on a consumed app: only the owning app refreshes its transforms and pushes to its boards |
 | `(*ConsumedApp).IsConnected()`, `Connection()` | Whether the connection to the provider is open; the underlying `*wamp.Connection` |
 | `(*ConsumedApp).Close(ctx)` | Closes the handle; `Stop` closes all of them |
@@ -741,7 +741,7 @@ _, err = weather.SubscribeToTable(ctx, "forecasts", func(ev *ironflock.Event) { 
 `ConsumedApp.Tables` and `ConsumedApp.Transforms` are what the provider shares on the handle's stage: `TableInfo`
 values with `Tablename`, `Description` and `Columns`, the column definitions of the provider's data template
 (`{"id": "temperature", "dataType": "numeric"}`, say). `ListConsumableApps` returns a `ConsumedAppInfo` per
-provider — `App`, `ProviderAppKey` and `Stages` — whose `Catalog("dev")` or `Catalog("prod")` is the
+provider — `App`, `ProviderAppKey`, `Stages` and `ReadStage` (`"prod"` for `alarms`, empty for most providers) — whose `Catalog("dev")` or `Catalog("prod")` is the
 `*StageCatalog` (`Tables`, `Transforms`) of that stage, nil where the provider has no data backend;
 `ConnectToAllApps` skips those.
 
@@ -762,6 +762,55 @@ auth reason counts as one, as does each refused reconnect), the first at least 6
 refuses the same way while it briefly cannot verify access. Until then the handle keeps reconnecting, and
 recovers if a reconnect succeeds. Once the denial is final, `OnError` is called and the handle is evicted: the
 next `ConnectToApp` opens a fresh connection.
+
+### Reading alarms
+
+Every project has a platform provider named `alarms` (the constant `ironflock.AlarmsApp`) that holds the
+project's alarms. Declare it in the data template like any other provider; the project user grants the access:
+
+```yaml
+# .ironflock/data-template.yml of your app
+consumes:
+  - app: alarms
+    reason: Show the alarms of each machine next to its maintenance history
+```
+
+```go
+alarms, err := ifl.ConnectToApp(ctx, ironflock.AlarmsApp)
+
+// The current state of every alarm: one row per alarm
+current, err := alarms.GetHistory(ctx, "alarms", &ironflock.TableQueryParams{
+	Limit:     100,
+	FilterAnd: []ironflock.Filter{ironflock.Latest()},
+})
+
+// The status changes of one alarm, oldest first
+events, err := alarms.GetHistory(ctx, "alarm_events", &ironflock.TableQueryParams{
+	Limit:     500,
+	FilterAnd: []ironflock.Filter{ironflock.Where("alarm_key", "=", 42)},
+})
+
+// New status changes as they happen
+_, err = alarms.SubscribeToTable(ctx, "alarm_events", func(ev *ironflock.Event) { log.Println(ev.Row()) })
+```
+
+| Table | Rows | Columns |
+|-------|------|--------------|
+| `alarms` | One row per version of an alarm; `Latest()` gives the current state of each alarm (entity `alarm_key`); a deleted alarm keeps a last row with `deleted` true, so filter on that column | `tsp`, `alarm_key`, `alarm_name`, `display_name`, `status` (`OK`, `MINOR`, `MAJOR`, `CRITICAL`, or empty for unknown), `status_tsp`, `status_row` (the values of the row that set the status), `observing`, `watched_app`, `watched_app_key`, `watched_backend_key`, `watched_table`, `auto_resolve`, `conditions`, `assessment`, `assigned_to`, `changed_by`, `deleted` |
+| `alarm_events` | One row per status change; `GetHistory` returns them oldest first | `tsp`, `event_id` (a UUID, to keep as the source reference), `alarm_key`, `alarm_name`, `display_name`, `from_status`, `to_status`, `cause` (`data`, `reset`, `stopped`, `deleted`), `watched_app`, `watched_app_key`, `watched_table`, `device_name`, `row_tsp`, `row` (the values of the row that caused the change), `condition`, `changed_by` |
+
+Both tables also have the system columns `device_key` and `authid` that every table has. In `alarm_events`,
+`device_key` is the device that wrote the row (its name is `device_name`).
+
+The alarms exist in PROD only: a development run (`ENV` other than `PROD`) reads the project's production
+alarms too, and the handle's `Stage` is `"prod"`. The access is read-only, like every cross-app access; only the
+platform writes these tables. An event carries the row that caused it, so an app with access to `alarms` sees
+those values even without access to the watched app. The recipients of an alarm's notifications are private.
+
+The error codes are those above: `NO_GRANT` when `alarms` is not declared in `consumes:` or the project user has
+not granted it, `PROVIDER_NOT_INSTALLED` when the call asks for `Stage: "dev"` (or the platform has no alarms
+backend in the project yet), `PRIVATE_TABLE` for a table other than `alarms` and `alarm_events`, and
+`NOT_AUTHORIZED` when the router refuses the connection.
 
 ## Managed File Storage
 

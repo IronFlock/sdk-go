@@ -86,6 +86,11 @@ const (
 // It behaves like any other table (GetHistory, SubscribeToTable, boards).
 const ErrorLogsTable = "error-logs"
 
+// AlarmsApp is the name of the platform's alarms provider. Every project has
+// it, in PROD only: ConnectToApp(ctx, AlarmsApp) reads the project's alarms
+// (tables alarms and alarm_events), also from a development run.
+const AlarmsApp = "alarms"
+
 // DefaultReconnectWindow is how long table writes and reads ride out a
 // platform restart by default, and Publish, Subscribe and
 // RegisterDeviceFunction wait for a connection (see WithReconnectWindow).
