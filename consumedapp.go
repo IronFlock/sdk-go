@@ -44,6 +44,21 @@ type ConsumedAppInfo struct {
 		Dev  *StageCatalog `json:"dev,omitempty"`
 		Prod *StageCatalog `json:"prod,omitempty"`
 	} `json:"stages"`
+	// ReadStage is the stage the provider is read on, whatever the
+	// consumer's own stage ("prod" for the alarms provider; "" for most
+	// providers). ConnectToApp and ConnectToAllApps connect to it unless a
+	// stage is asked for.
+	ReadStage string `json:"read_stage,omitempty"`
+}
+
+// readStage returns the stage the provider names (ReadStage, lower case), or
+// "" when it names none.
+func (i *ConsumedAppInfo) readStage() string {
+	s := strings.ToLower(strings.TrimSpace(i.ReadStage))
+	if s != "dev" && s != "prod" {
+		return ""
+	}
+	return s
 }
 
 // Catalog returns the catalog of stage ("dev" or "prod"), or nil.
@@ -110,6 +125,9 @@ type consumedEntry struct {
 	done chan struct{}
 	app  *ConsumedApp
 	err  error
+	// key is the cache key the entry is cached under ("" once it left the
+	// cache without being evicted), guarded by IronFlock.mu.
+	key string
 }
 
 // wait returns the outcome of the attempt, or ctx.Err() when ctx is done
@@ -437,6 +455,11 @@ func (f *IronFlock) consumedStage(stage string) (string, error) {
 // Handles are cached per app and stage: a second call returns the same
 // handle, and concurrent calls share one attempt.
 //
+// Without a stage option, the stage is the one the provider names in its
+// resolve answer (read_stage: the alarms provider is read on "prod"), and
+// otherwise the app's own stage. The handle is cached under the stage it
+// connects to.
+//
 // The connection needs the per-app credential the device agent injects
 // (APP_AUTH_ID and APP_AUTH_SECRET), or one passed with WithCredentials. With
 // the legacy device credential (the serial-number fallback, e.g. under an
@@ -466,13 +489,24 @@ func (f *IronFlock) ConnectToApp(ctx context.Context, appName string, opts ...Co
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	entry, err := f.cachedOpen(appName, stage, func(ctx context.Context, evict func()) (*ConsumedApp, error) {
-		return f.openConsumedApp(ctx, appName, stage, evict, o.OnError)
+	explicit := strings.TrimSpace(o.Stage) != ""
+	entry, err := f.cachedOpen(appName, stage, func(ctx context.Context, evict func(), follow func(string) *consumedEntry) (*ConsumedApp, error) {
+		if explicit {
+			follow = nil // a stage asked for is kept, whatever the provider names
+		}
+		return f.openConsumedApp(ctx, appName, stage, evict, follow, o.OnError)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return entry.wait(ctx)
+	app, err := entry.wait(ctx)
+	if err == nil && explicit && app.Stage != stage {
+		// A call without a stage shared this attempt and moved on to the
+		// stage its provider names (read_stage), leaving this key: open the
+		// stage asked for on its own.
+		return f.ConnectToApp(ctx, appName, o)
+	}
+	return app, err
 }
 
 // ListConsumableApps lists every non-private provider of this project, with
@@ -530,7 +564,8 @@ func decodeAppInfo(m map[string]any) (*ConsumedAppInfo, error) {
 
 // ConnectToAllApps opens read-only connections to every non-private
 // provider that has a data backend for the stage (wildcard consumers only).
-// Handles share ConnectToApp's cache.
+// Handles share ConnectToApp's cache. Without a stage option, a provider that
+// names the stage it is read on (read_stage) is opened on that stage.
 func (f *IronFlock) ConnectToAllApps(ctx context.Context, opts ...ConnectToAllAppsOptions) ([]*ConsumedApp, error) {
 	var o ConnectToAllAppsOptions
 	if len(opts) > 0 {
@@ -551,18 +586,23 @@ func (f *IronFlock) ConnectToAllApps(ctx context.Context, opts ...ConnectToAllAp
 	}
 	var entries []*consumedEntry
 	seen := make(map[*consumedEntry]bool)
+	explicit := strings.TrimSpace(o.Stage) != ""
 	for i := range infos {
 		info := &infos[i]
-		if info.Catalog(stage) == nil {
+		providerStage := stage
+		if rs := info.readStage(); rs != "" && !explicit {
+			providerStage = rs
+		}
+		if info.Catalog(providerStage) == nil {
 			continue // no data backend for this stage
 		}
 		if info.App == "" {
 			f.log.Warn(fmt.Sprintf("Skipping a provider without an app name (provider_app_key %d)", info.ProviderAppKey))
 			continue
 		}
-		entry, err := f.cachedOpen(info.App, stage,
-			func(ctx context.Context, evict func()) (*ConsumedApp, error) {
-				return f.openFromInfo(ctx, info, stage, evict, onDenied)
+		entry, err := f.cachedOpen(info.App, providerStage,
+			func(ctx context.Context, evict func(), _ func(string) *consumedEntry) (*ConsumedApp, error) {
+				return f.openFromInfo(ctx, info, providerStage, evict, onDenied)
 			})
 		if err != nil {
 			return nil, err
@@ -597,14 +637,20 @@ func (f *IronFlock) ConnectToAllApps(ctx context.Context, opts ...ConnectToAllAp
 	return opened, nil
 }
 
+// consumedKey is the cache key of app on stage. Lower-cased so that
+// ConnectToApp and ConnectToAllApps share entries: the platform returns app
+// names in lower case.
+func consumedKey(app, stage string) string {
+	return strings.ToLower(app) + ":" + stage
+}
+
 // cachedOpen returns the cache entry of app on stage, starting open in the
 // background when there is none. open runs on a context Stop cancels and
 // receives the function that evicts this entry (and only this entry) from
-// the cache.
-func (f *IronFlock) cachedOpen(app, stage string, open func(ctx context.Context, evict func()) (*ConsumedApp, error)) (*consumedEntry, error) {
-	// Lower-cased so that ConnectToApp and ConnectToAllApps share entries:
-	// the platform returns app names in lower case.
-	key := strings.ToLower(app) + ":" + stage
+// the cache, and the function that moves it to another stage of the app
+// (see follow).
+func (f *IronFlock) cachedOpen(app, stage string, open func(ctx context.Context, evict func(), follow func(string) *consumedEntry) (*ConsumedApp, error)) (*consumedEntry, error) {
+	key := consumedKey(app, stage)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.stopped {
@@ -613,17 +659,38 @@ func (f *IronFlock) cachedOpen(app, stage string, open func(ctx context.Context,
 	if e, ok := f.consumed[key]; ok {
 		return e, nil
 	}
-	e := &consumedEntry{done: make(chan struct{})}
+	e := &consumedEntry{done: make(chan struct{}), key: key}
 	f.consumed[key] = e
-	go f.runOpen(e, app, stage, func() { f.evict(key, e) }, open)
+	go f.runOpen(e, app, stage, func() { f.evict(e) }, func(s string) *consumedEntry { return f.follow(e, app, s) }, open)
 	return e, nil
+}
+
+// follow caches e under app's stage instead of the key it was cached under,
+// so that a key never serves another stage. When an entry is cached there
+// already, e leaves the cache and that entry is returned for e to share.
+func (f *IronFlock) follow(e *consumedEntry, app, stage string) *consumedEntry {
+	key := consumedKey(app, stage)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e.key != "" && f.consumed[e.key] == e {
+		delete(f.consumed, e.key)
+	}
+	e.key = ""
+	if other, ok := f.consumed[key]; ok {
+		return other
+	}
+	if !f.stopped {
+		e.key = key
+		f.consumed[key] = e
+	}
+	return nil
 }
 
 // runOpen runs one attempt to open app on stage and publishes its outcome
 // on e. A failed attempt is evicted before its waiters wake, so one that
 // retries at once starts a fresh attempt.
-func (f *IronFlock) runOpen(e *consumedEntry, app, stage string, evict func(), open func(ctx context.Context, evict func()) (*ConsumedApp, error)) {
-	a, err := open(f.lifetime, evict)
+func (f *IronFlock) runOpen(e *consumedEntry, app, stage string, evict func(), follow func(string) *consumedEntry, open func(ctx context.Context, evict func(), follow func(string) *consumedEntry) (*ConsumedApp, error)) {
+	a, err := open(f.lifetime, evict, follow)
 	if err == nil {
 		// Decide under the lock Stop takes its snapshot of the cache under:
 		// either the snapshot finds the outcome published, and Stop closes
@@ -668,18 +735,21 @@ func abortedByStop(lifetime context.Context, err error) bool {
 		!errors.As(err, &cerr)
 }
 
-// evict removes e from the cache, if key still maps to it.
-func (f *IronFlock) evict(key string, e *consumedEntry) {
+// evict removes e from the cache, if its key still maps to it.
+func (f *IronFlock) evict(e *consumedEntry) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.consumed[key] == e {
-		delete(f.consumed, key)
+	if e.key != "" && f.consumed[e.key] == e {
+		delete(f.consumed, e.key)
 	}
 }
 
 // openConsumedApp resolves a provider on the app's own realm and opens the
-// connection to its realm.
-func (f *IronFlock) openConsumedApp(ctx context.Context, appName, stage string, evict func(), onDenied func(*CrossAppAccessError)) (*ConsumedApp, error) {
+// connection to its realm. follow is given when the caller asked for no
+// stage: the open then takes the stage the resolve answer names
+// (read_stage), and moves its cache entry there (sharing an entry cached
+// there already).
+func (f *IronFlock) openConsumedApp(ctx context.Context, appName, stage string, evict func(), follow func(string) *consumedEntry, onDenied func(*CrossAppAccessError)) (*ConsumedApp, error) {
 	res, err := f.call(ctx, uriAppAccessResolve, []any{map[string]any{"app": appName}}, nil, nil, 0)
 	if err != nil {
 		return nil, callFailed(fmt.Sprintf("Call of procedure '%s'", uriAppAccessResolve), err)
@@ -697,6 +767,12 @@ func (f *IronFlock) openConsumedApp(ctx context.Context, appName, stage string, 
 	}
 	if info.App == "" {
 		info.App = appName
+	}
+	if rs := info.readStage(); follow != nil && rs != "" && rs != stage {
+		stage = rs
+		if other := follow(stage); other != nil {
+			return other.wait(ctx)
+		}
 	}
 	return f.openFromInfo(ctx, info, stage, evict, onDenied)
 }
