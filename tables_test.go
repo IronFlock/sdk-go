@@ -295,6 +295,9 @@ func TestWhichOperationsUseTheReconnectWindow(t *testing.T) {
 		_, _ = f.RevealSecrets(bg, "t", nil)
 		_, _ = f.VerifySecret(bg, "t", "c", "x", nil)
 		_, _ = f.RefreshTransform(bg, "t")
+		_, _ = f.CreateConversation(bg, 1234, "case", nil)
+		_, _ = f.SendPrompt(bg, "conv-1", "hi", nil)
+		_ = f.CancelConversation(bg, "conv-1")
 		if n := len(f.own.allPublishes()); n != 0 {
 			t.Errorf("%d table operations published", n)
 		}

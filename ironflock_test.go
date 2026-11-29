@@ -737,6 +737,15 @@ func gatedOps() []gatedOp {
 			_, err := f.RefreshTransform(bg, "hourly_avg")
 			return err
 		}},
+		{"CreateConversation", tableOp, func(f *testFlock) error {
+			_, err := f.CreateConversation(bg, 1234, "case", nil)
+			return err
+		}},
+		{"SendPrompt", tableOp, func(f *testFlock) error {
+			_, err := f.SendPrompt(bg, "conv-1", "hi", nil)
+			return err
+		}},
+		{"CancelConversation", tableOp, func(f *testFlock) error { return f.CancelConversation(bg, "conv-1") }},
 		{"Publish", windowOp, func(f *testFlock) error { return f.Publish(bg, "com.example.topic", 1) }},
 		{"Call", plainOp, func(f *testFlock) error {
 			_, err := f.Call(bg, "com.example.procedure")
@@ -786,6 +795,10 @@ func answerServices(c *fakeConn) {
 			return resultOf(resolveResult()), nil
 		case uriAppAccessList:
 			return resultOf(listResult()), nil
+		case aiCreateProcedure:
+			return resultOf(map[string]any{"conversation_id": "conv-1"}), nil
+		case aiSendProcedure:
+			return resultOf(map[string]any{"success": true, "queued": true, "conversation_id": "conv-1"}), nil
 		case "files.read.namespaces":
 			return resultOf(map[string]any{"success": true, "payload": map[string]any{
 				"namespaces": []any{map[string]any{"name": "default"}}}}), nil

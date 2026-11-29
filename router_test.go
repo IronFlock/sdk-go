@@ -21,6 +21,7 @@ import (
 	"github.com/ironflock/nexus/v3/router/auth"
 	nxwamp "github.com/ironflock/nexus/v3/wamp"
 
+	"github.com/ironflock/sdk-go/internal/jsontext"
 	"github.com/ironflock/sdk-go/wamp"
 )
 
@@ -1272,6 +1273,42 @@ func TestRefreshTransformRidesOutABackendRestart(t *testing.T) {
 	got := recv(t, args, "the refresh arguments")
 	if len(got) != 1 || !reflect.DeepEqual(got[0], map[string]any{}) {
 		t.Errorf("arguments %#v, want one empty object", got)
+	}
+}
+
+// The AI conversation calls ride out a restart of the AI service like the
+// table calls, and send their one object as it is.
+func TestAIConversationCallsRideOutARestart(t *testing.T) {
+	tr := newTestRouter(t, true)
+	f := startedRealFlock(t, tr)
+	calls := backendComingBack(t, tr, "sys.ai.conversation.send")
+	reply, err := f.SendPrompt(timeout(t, 10*time.Second), "conv-1", "hi", nil)
+	if err != nil {
+		t.Fatalf("SendPrompt across a restart of the AI service: %v", err)
+	}
+	if !reply.Success || !reflect.DeepEqual(reply.Raw, map[string]any{"success": true}) {
+		t.Errorf("reply %#v", reply)
+	}
+	if n := calls.Load(); n != 3 {
+		t.Errorf("called sys.ai.conversation.send %d times, want 3", n)
+	}
+
+	args := make(chan nxwamp.List, 1)
+	if err := tr.local(t).Register("sys.ai.conversation.create", func(_ context.Context, inv *nxwamp.Invocation) client.InvokeResult {
+		args <- inv.Arguments
+		return client.InvokeResult{Args: nxwamp.List{map[string]any{"conversation_id": "conv-9"}}}
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	id, err := f.CreateConversation(timeout(t, 5*time.Second), 1234, "case",
+		&ConversationOptions{Scope: map[string]any{"case_id": "C-1042"}})
+	if err != nil || id != "conv-9" {
+		t.Fatalf("CreateConversation: %q, %v", id, err)
+	}
+	got := recv(t, args, "the create arguments")
+	const want = `[{"agent":"case","scope":{"case_id":"C-1042"},"user":1234}]`
+	if s := jsontext.Compact(got); s != want {
+		t.Errorf("arguments %s, want %s", s, want)
 	}
 }
 

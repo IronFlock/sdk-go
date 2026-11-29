@@ -173,7 +173,8 @@ func WithCredentials(authID, secret string) Option {
 // WithReconnectWindow sets how long a table call (PublishToTable,
 // AppendToTable, PublishRowsToTable, AppendRowsToTable, ReportError,
 // GetHistory, GetSeriesHistory, RevealSecrets, VerifySecret,
-// RefreshTransform, a consumed app's history reads, and the read that
+// RefreshTransform, CreateConversation, SendPrompt, CancelConversation, a
+// consumed app's history reads, and the read that
 // catches a table subscription up after a reconnect) rides out a platform
 // restart before it fails: it waits
 // that long for the connection to come back and for the platform to serve

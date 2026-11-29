@@ -557,6 +557,9 @@ that cannot be converted (a channel, a function) is answered with `wamp.error.ru
 the router discloses the caller, `inv.Details["caller_authid"]` is the calling device's serial number, whichever
 credential it used.
 
+> **Called by an AI agent?** Inside the handler, [`ironflock.CallContextFrom(ctx)`](#callcontextfromctx-callcontext)
+> returns the AI conversation the call belongs to, or `nil`. The handler's own arguments do not change.
+
 `RegisterOptions` sets `Match` (`"prefix"` or `"wildcard"`), `Invoke` (the router accepts only single
 registrations: leave it empty), `ForceReregister` (default true: the registration takes the procedure over from
 a previous session of the app, after a crash, say) and `Extra`, further WAMP REGISTER options sent as they are.
@@ -812,6 +815,174 @@ not granted it, `PROVIDER_NOT_INSTALLED` when the call asks for `Stage: "dev"` (
 backend in the project yet), `PRIVATE_TABLE` for a table other than `alarms` and `alarm_events`, and
 `NOT_AUTHORIZED` when the router refuses the connection.
 
+## AI Conversations
+
+An app can hold conversations with its own AI agents (declared in the app's `ai-template.yml`). A conversation
+belongs to the app that started it, either through a board's AI chat widget or through `CreateConversation`
+below. The platform records the app's conversations in two tables of the app's own data backend, so the app reads
+and follows them like any other table.
+
+### The tables `ai-conversations` and `ai-messages`
+
+| Table | One row per | Columns |
+|-------|-------------|---------|
+| `ai-conversations` | version of a conversation (a new row on every change); the entity is `conversation_id` | `tsp`, `conversation_id`, `state` (`THINKING`, `WAITING` or `IDLE`), `title`, `agent`, `agent_app_key`, `user_account_key`, `user_name`, `origin` (`widget` or `sdk`), `widget_key`, `scope` (json), `started_by_device_key`, `deleted` |
+| `ai-messages` | finished message or tool call | `tsp`, `conversation_id`, `message_id`, `role` (`user`, `assistant`, `tool`, `question` or `confirmation`), `text`, `agent`, `tool_name`, `tool_args` (json), `tool_status`, `device_key` |
+
+- **Only the platform writes them.** Appends from the app or a board are refused. They are empty until the app
+  has a conversation.
+- **What they hold:** the users' prompts, the conversations' state, the agents' questions and confirmations, the
+  app's own tool calls, and the answers of the app's own agents. Never the IronFlock assistant's answers, and
+  nothing of other apps.
+- **They are private.** Only the app's code, its transforms and its own board's bindings can read them. Other
+  apps never see them.
+- **A board widget bound to them shows every user's conversations to everyone who can open the board.** Bind them
+  on a board only when that is intended.
+- **Streamed text is not stored.** A message appears once it is finished; progress shows as `state` changes in
+  `ai-conversations`. A conversation the user deletes gets a new version with `deleted = true`; its messages stay.
+- **Tool calls in a conversation are recorded under its `conversation_id`**, also those of the sub-agents it
+  delegated to, with the agent's name in `agent`.
+
+```go
+// Every finished message and tool call, as it happens
+_, err := ifl.SubscribeToTable(ctx, "ai-messages", func(ev *ironflock.Event) {
+	if row := ev.Row(); row["role"] == "assistant" {
+		log.Println(row["conversation_id"], row["text"])
+	}
+})
+
+// The messages of one conversation, oldest first
+messages, err := ifl.GetHistory(ctx, "ai-messages", &ironflock.TableQueryParams{
+	Limit:     500,
+	FilterAnd: []ironflock.Filter{ironflock.Where("conversation_id", "=", conversationID)},
+})
+
+// The current state of every conversation: the latest version per conversation
+conversations, err := ifl.GetHistory(ctx, "ai-conversations", &ironflock.TableQueryParams{
+	Limit:     100,
+	FilterAnd: []ironflock.Filter{ironflock.Latest()},
+})
+```
+
+### `CreateConversation(ctx, user int, agent string, opts *ConversationOptions) (string, error)`
+
+Starts an AI conversation that belongs to this app and returns its ID. It calls `sys.ai.conversation.create` on
+the app's realm; the platform takes the project, the app and the stage from the app's connection. The
+conversation appears in `ai-conversations` with `origin` `sdk`, and only this app, in the same stage, can send
+prompts to it or cancel it. `agent` must be one of the app's own agents, as its `ai-template.yml` declares it; the
+IronFlock assistant cannot be chosen.
+
+The conversation runs on behalf of `user`, the account key of a member of the project (as `user_account_key`
+holds it). The platform refuses any other account.
+
+**A tool that needs a person's confirmation is refused in an SDK conversation.** Nobody sees a confirmation form
+there, so the agent cannot run such a tool, and is told so. Ordinary questions the agent asks back can be
+answered with `SendPrompt`.
+
+**Limits per app and stage:** 10 conversation starts a minute, 30 prompts a minute and 5 conversations with a turn
+running at once. Beyond them the platform refuses with `ironflock.ai.rate_limited`.
+
+```go
+id, err := ifl.CreateConversation(ctx, 1234, "case", &ironflock.ConversationOptions{ // 1234: a project member's account key
+	Scope: map[string]any{"case_id": "C-1042"},
+})
+if err != nil {
+	return err
+}
+reply, err := ifl.SendPrompt(ctx, id, "Summarize case C-1042.", nil)
+if err != nil {
+	return err
+}
+log.Println(reply.Response) // "" when the prompt was only queued
+```
+
+`opts` may be nil. `ConversationOptions` has two fields, both optional; their values are converted like any
+payload (see [Arguments and keyword arguments](#arguments-and-keyword-arguments)), and a nil map is not sent:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `Scope` | `map[string]any` | Values that describe what the conversation is about, e.g. `{"case_id": "C-1042"}`. Stored with the conversation (column `scope`) |
+| `Context` | `map[string]any` | Further information for the agent, passed along with the conversation. `Context["language"]` (e.g. `"de"`) sets the conversation's language; the default is `"en"` |
+
+Errors: `ErrInvalidArgument` when `user` is not positive, `agent` is blank, or a value of `opts` cannot be
+converted; an `*OperationError` when the call fails (e.g. no connection within the reconnect window) or the
+platform refuses it. A refusal carries the platform's WAMP error, which `ironflock.WampURI(err)` reads:
+`ironflock.ai.not_a_member` (`URIAINotAMember`: `user` is not a project member), `ironflock.ai.agent_not_found`
+(`URIAIAgentNotFound`: the agent is not one of the app's), `ironflock.ai.rate_limited` (`URIAIRateLimited`) or
+`ironflock.ai.unavailable` (`URIAIUnavailable`). When the procedure is not served at all, the message says that
+the platform's AI service is not available.
+
+### `SendPrompt(ctx, conversationID, text string, opts *PromptOptions) (*PromptReply, error)`
+
+Sends a prompt to a conversation this app started with `CreateConversation`. It calls
+`sys.ai.conversation.send`. A person's conversation in a board's chat widget is refused. At most 30 prompts a
+minute per app and stage; more are refused with `ironflock.ai.rate_limited`.
+
+By default it waits for the end of the agent's turn; `&ironflock.PromptOptions{NoWait: true}` returns at once
+(`opts` may be nil). The answer is one of these:
+
+| When | Answer |
+|------|--------|
+| Waited, the turn ran | `Success`, `Response` (the agent's answer), `ConversationID`, `ToolsUsed` (the names of the tools it called), `Usage` (`InputTokens`, `OutputTokens`, `Model`) and `Error`, when the agent's turn ends. A turn that ends with a question leaves the conversation `WAITING`; answer it with the next prompt. A turn that failed or was cancelled has `Success` false and an `Error` |
+| Waited while a turn runs already | The prompt is queued for that turn: `Success` and `Queued` true, `ConversationID`, no `Response`. `Outcome` may be `"returned"`: the prompt was handed back without being taken, so send it again |
+| `NoWait` | At once: `Success` and `Queued` true, `ConversationID`. Follow the conversation in the tables |
+
+`Raw` holds the answer as the platform sent it. The fields are read defensively: a flag is set only by `true`, a
+text only by a string; `Usage` is nil when the answer has none.
+
+The SDK sets no time limit. When `ctx` ends, `SendPrompt` returns, but the agent's turn goes on;
+`CancelConversation` stops it.
+
+Errors: `ErrInvalidArgument` when `conversationID` or `text` is blank; an `*OperationError` when the call fails or
+the platform refuses it, with its WAMP error: e.g. `ironflock.ai.conversation_not_found`
+(`URIAIConversationNotFound`) for a conversation this app did not start through the SDK, or
+`ironflock.ai.rate_limited`.
+
+### `CancelConversation(ctx, conversationID string) error`
+
+Stops the agent's running turn in a conversation this app started with `CreateConversation`; a person's
+conversation in a board's chat widget is refused. It calls `sys.ai.conversation.cancel`. The conversation stays
+readable in the tables and takes further prompts.
+
+Errors: `ErrInvalidArgument` when `conversationID` is blank; an `*OperationError` when the call fails or the
+platform refuses it, with its WAMP error, e.g. `ironflock.ai.conversation_not_found`.
+
+`CreateConversation`, `SendPrompt` and `CancelConversation` ride out a platform restart within the reconnect
+window, as the table operations do (see [Connection reliability](#connection-reliability)).
+
+### `CallContextFrom(ctx) *CallContext`
+
+Tells a handler registered with [`RegisterDeviceFunction`](#registerdevicefunctionctx-topic-handler-opts-registeroptions-registration-error)
+which AI conversation called it. When an AI agent's tool call invokes the function,
+`ironflock.CallContextFrom(ctx)`, with the `ctx` the handler got, returns a `*CallContext`:
+
+- `ConversationID` is the conversation the person or the app started, also when an agent it delegated to made
+  the call, so it matches `conversation_id` in `ai-conversations` and `ai-messages`.
+- `Agent` is the calling agent's name as the app's `ai-template.yml` declares it (e.g. `"case"`), or `"router"`
+  for the IronFlock assistant.
+
+It returns `nil` for any other `ctx`, and inside a handler that was not called by an AI agent (a board's action,
+another device, a direct call). The platform sets the value. The handler's own arguments do not change: it gets
+exactly the arguments of the call, as before.
+
+```go
+_, err := ifl.RegisterDeviceFunction(ctx, "create_case", func(ctx context.Context, inv *ironflock.Invocation) (any, error) {
+	title, _ := inv.Kwargs["title"].(string)
+	row := ironflock.Row{"tsp": time.Now(), "title": title}
+	if cc := ironflock.CallContextFrom(ctx); cc != nil {
+		row["conversation_id"] = cc.ConversationID
+	}
+	if _, err := ifl.AppendToTable(ctx, "cases", row); err != nil {
+		return nil, err
+	}
+	return map[string]any{"created": title}, nil
+})
+```
+
+The value travels with the `ctx`: goroutines the handler starts with it, or with a context derived from it, see
+it too. Each call returns a new value. A complete program is in
+[examples/ai_conversation](examples/ai_conversation).
+
 ## Managed File Storage
 
 Every app data backend gets private object storage alongside its tables.
@@ -922,6 +1093,7 @@ connection. A refused action fails with `wamp.error.not_authorized` (`ironflock.
 | `<SWARM_KEY>.<DEVICE_KEY>.<APP_KEY>.<STAGE>.<name>` | register (single), call, publish | `RegisterDeviceFunction`, `CallDeviceFunction` |
 | `append.…`, `appendBulk.…`, `history.transformed.…`, `secret.reveal.…`, `secret.verify.…`, `transform.refresh.<transform>`, `files.read.…`, `files.write.…` | call (the SDK calls them) | table writes (`PublishToTable` and `ReportError` included), history, secret, `RefreshTransform` and file APIs |
 | `sys.appaccess.list`, `sys.appaccess.resolve` | call | `ListConsumableApps`, `ConnectToApp`, `ConnectToAllApps` |
+| `sys.ai.conversation.create`, `sys.ai.conversation.send`, `sys.ai.conversation.cancel` | call | `CreateConversation`, `SendPrompt`, `CancelConversation` |
 
 **Identity-checked names.** Names that start with a digit — the table write topics and the device-function
 URIs — also pass the platform's identity check, which binds them to your realm's swarm key. A registration is
@@ -931,8 +1103,8 @@ four segments. Publish and call need only your realm's swarm key: a row publishe
 app key is accepted, but reaches no data backend and is lost. Apps cannot subscribe to these names. Let the SDK
 build these URIs (`RegisterDeviceFunction`, `CallDeviceFunction`), and write rows with the table methods.
 
-**Reserved names.** The router refuses `sys.` apart from the two cross-app procedures above, and `wamp.` apart
-from `wamp.session.get` (the JavaScript SDK's heartbeat). The other names in the table belong to the platform:
+**Reserved names.** The router refuses `sys.` apart from the cross-app and AI conversation procedures above, and
+`wamp.` apart from `wamp.session.get` (the JavaScript SDK's heartbeat). The other names in the table belong to the platform:
 do not start your own names with a digit, `bulk.`, `transformed.`, `databackend.errors.`, `files.`, `append.`,
 `appendBulk.`, `history.`, `secret.` or `transform.`. Every other first segment is your app's own topic space. Nobody
 subscribes to raw table topics — the data backend also takes rows published there (boards' forms write there,
@@ -960,7 +1132,8 @@ intervals, then reconnects. This covers subscribe-only apps and cross-app connec
 
 Table operations (`PublishToTable`, `AppendToTable`, the bulk variants, `ReportError`, the history, series and
 secret reads, `RefreshTransform`, a consumed app's history and series reads, and the catch-up read of a table
-subscription) ride out a platform restart: they wait up to the reconnect window (default 60 s, `WithReconnectWindow`) for the
+subscription) and the AI conversation calls (`CreateConversation`, `SendPrompt`, `CancelConversation`) ride out a
+platform restart: they wait up to the reconnect window (default 60 s, `WithReconnectWindow`) for the
 connection to come back, and retry while the data backend has not registered its procedures again yet (after
 0.5 s, doubling up to 5 s) — so a write or read of a table the data template does not declare (or a misspelled
 name) fails with `wamp.error.no_such_procedure` only once the window is up. The table publishes
@@ -1053,6 +1226,9 @@ it takes the more robust variant; Go-specific choices:
 - `VerifySecret` returns `{Match, Checked}` (as JavaScript); Python returns only the boolean.
 - `RefreshTransform` returns a struct whose `Rows` is 0 when nothing was published; the Python and JavaScript
   results omit `rows` then.
+- `SendPrompt` returns a `*PromptReply` with typed fields and the answer as sent in `Raw`; Python returns the
+  dict. The call context of a device function is `CallContextFrom(ctx)`, read from the handler's `ctx`, where
+  Python reads `call_context()` from a context variable. Go names the AI refusals as constants (`URIAI…`).
 - Filter groups (`Or`/`And`) are supported (as JavaScript), and the cross-app secret-column guard also looks
   inside them.
 - Liveness uses WebSocket pings (as Python); the JavaScript SDK uses a WAMP heartbeat because browsers have no
