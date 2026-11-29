@@ -238,10 +238,40 @@ const transformRefreshHint = "The data backend registers it only for a transform
 	"the name is not a transform's `tablename` (a table has no refresh procedure; check `transforms:` in data-template.yml), " +
 	"the app's data backend is not running, or it predates on-demand transform refresh (update it)."
 
+// aiConversationHint replaces historyHint for the AI conversation
+// procedures (sys.ai.conversation.create, .send, .cancel), which the
+// platform's AI service registers. The Python SDK uses the same text.
+const aiConversationHint = "The platform's AI service is not available."
+
+// Refusals of the platform's AI service. CreateConversation, SendPrompt and
+// CancelConversation fail with an *OperationError around a *WampError
+// carrying one of these URIs (and the reason as its first argument): branch
+// on WampURI(err). The SDK retries none of them.
+const (
+	// URIAINotAMember: CreateConversation for an account that is not a
+	// member of the project, or a prompt to a conversation whose account is
+	// no member any more.
+	URIAINotAMember = "ironflock.ai.not_a_member"
+	// URIAIAgentNotFound: CreateConversation with an agent that is not one
+	// of the app's own agents (its ai-template.yml).
+	URIAIAgentNotFound = "ironflock.ai.agent_not_found"
+	// URIAIConversationNotFound: SendPrompt or CancelConversation for a
+	// conversation this app did not start with CreateConversation in this
+	// stage (a person's conversation in a board's chat widget, say).
+	URIAIConversationNotFound = "ironflock.ai.conversation_not_found"
+	// URIAIRateLimited: beyond 10 conversation starts a minute, 30 prompts a
+	// minute or 5 conversations with a turn running at once, per app and
+	// stage.
+	URIAIRateLimited = "ironflock.ai.rate_limited"
+	// URIAIUnavailable: the AI service could not store or read the
+	// conversation. Temporary: try again later.
+	URIAIUnavailable = "ironflock.ai.unavailable"
+)
+
 // historyFailed wraps a failed history-style RPC, spelling out the
-// not-registered case. A non-empty hint (secretRPCHint, transformRefreshHint)
-// explains that case for the procedure; "" keeps the history reads' wording
-// and historyHint.
+// not-registered case. A non-empty hint (secretRPCHint, transformRefreshHint,
+// aiConversationHint) explains that case for the procedure; "" keeps the
+// history reads' wording and historyHint.
 func historyFailed(op, topic string, err error, hint string) error {
 	if err == nil {
 		return nil
