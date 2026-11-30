@@ -557,9 +557,6 @@ that cannot be converted (a channel, a function) is answered with `wamp.error.ru
 the router discloses the caller, `inv.Details["caller_authid"]` is the calling device's serial number, whichever
 credential it used.
 
-> **Called by an AI agent?** Inside the handler, [`ironflock.CallContextFrom(ctx)`](#callcontextfromctx-callcontext)
-> returns the AI conversation the call belongs to, or `nil`. The handler's own arguments do not change.
-
 `RegisterOptions` sets `Match` (`"prefix"` or `"wildcard"`), `Invoke` (the router accepts only single
 registrations: leave it empty), `ForceReregister` (default true: the registration takes the procedure over from
 a previous session of the app, after a crash, say) and `Extra`, further WAMP REGISTER options sent as they are.
@@ -948,40 +945,8 @@ Errors: `ErrInvalidArgument` when `conversationID` is blank; an `*OperationError
 platform refuses it, with its WAMP error, e.g. `ironflock.ai.conversation_not_found`.
 
 `CreateConversation`, `SendPrompt` and `CancelConversation` ride out a platform restart within the reconnect
-window, as the table operations do (see [Connection reliability](#connection-reliability)).
-
-### `CallContextFrom(ctx) *CallContext`
-
-Tells a handler registered with [`RegisterDeviceFunction`](#registerdevicefunctionctx-topic-handler-opts-registeroptions-registration-error)
-which AI conversation called it. When an AI agent's tool call invokes the function,
-`ironflock.CallContextFrom(ctx)`, with the `ctx` the handler got, returns a `*CallContext`:
-
-- `ConversationID` is the conversation the person or the app started, also when an agent it delegated to made
-  the call, so it matches `conversation_id` in `ai-conversations` and `ai-messages`.
-- `Agent` is the calling agent's name as the app's `ai-template.yml` declares it (e.g. `"case"`), or `"router"`
-  for the IronFlock assistant.
-
-It returns `nil` for any other `ctx`, and inside a handler that was not called by an AI agent (a board's action,
-another device, a direct call). The platform sets the value. The handler's own arguments do not change: it gets
-exactly the arguments of the call, as before.
-
-```go
-_, err := ifl.RegisterDeviceFunction(ctx, "create_case", func(ctx context.Context, inv *ironflock.Invocation) (any, error) {
-	title, _ := inv.Kwargs["title"].(string)
-	row := ironflock.Row{"tsp": time.Now(), "title": title}
-	if cc := ironflock.CallContextFrom(ctx); cc != nil {
-		row["conversation_id"] = cc.ConversationID
-	}
-	if _, err := ifl.AppendToTable(ctx, "cases", row); err != nil {
-		return nil, err
-	}
-	return map[string]any{"created": title}, nil
-})
-```
-
-The value travels with the `ctx`: goroutines the handler starts with it, or with a context derived from it, see
-it too. Each call returns a new value. A complete program is in
-[examples/ai_conversation](examples/ai_conversation).
+window, as the table operations do (see [Connection reliability](#connection-reliability)). A complete program is
+in [examples/ai_conversation](examples/ai_conversation).
 
 ## Managed File Storage
 
@@ -1227,8 +1192,7 @@ it takes the more robust variant; Go-specific choices:
 - `RefreshTransform` returns a struct whose `Rows` is 0 when nothing was published; the Python and JavaScript
   results omit `rows` then.
 - `SendPrompt` returns a `*PromptReply` with typed fields and the answer as sent in `Raw`; Python returns the
-  dict. The call context of a device function is `CallContextFrom(ctx)`, read from the handler's `ctx`, where
-  Python reads `call_context()` from a context variable. Go names the AI refusals as constants (`URIAI…`).
+  dict. Go names the AI refusals as constants (`URIAI…`).
 - Filter groups (`Or`/`And`) are supported (as JavaScript), and the cross-app secret-column guard also looks
   inside them.
 - Liveness uses WebSocket pings (as Python); the JavaScript SDK uses a WAMP heartbeat because browsers have no

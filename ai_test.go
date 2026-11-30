@@ -1,7 +1,6 @@
 package ironflock
 
 import (
-	"context"
 	"errors"
 	"reflect"
 	"strings"
@@ -11,16 +10,10 @@ import (
 	"github.com/ironflock/sdk-go/wamp"
 )
 
-// AI conversations of an app: CreateConversation, SendPrompt,
-// CancelConversation and CallContextFrom. The three calls go to
-// sys.ai.conversation.* on the app's own realm with one object argument,
-// ride out a platform restart like the table operations, and return the
-// platform's WAMP refusals. The call context is read from the INVOCATION
-// detail x_ironflock_trace, which the platform sets on the tool calls of its
-// AI agents (wamp's TestInvocationDetailsReachTheHandler checks that the
-// detail arrives over the wire).
-
-var testTrace = map[string]any{"conversation_id": "conv-1", "agent": "case"}
+// AI conversations of an app: CreateConversation, SendPrompt and
+// CancelConversation. The three calls go to sys.ai.conversation.* on the
+// app's own realm with one object argument, ride out a platform restart like
+// the table operations, and return the platform's WAMP refusals.
 
 func TestCreateConversation(t *testing.T) {
 	f := flock(t, WithReconnectWindow(7*time.Second))
@@ -313,201 +306,5 @@ func TestConsumedAppHasNoConversations(t *testing.T) {
 		if _, found := reflect.TypeOf(&ConsumedApp{}).MethodByName(name); found {
 			t.Errorf("ConsumedApp must not offer %s", name)
 		}
-	}
-}
-
-// ---------------------------------------------------------------------------
-// CallContextFrom
-// ---------------------------------------------------------------------------
-
-// registeredHandler registers handler with RegisterDeviceFunction and
-// returns the handler the connection invokes.
-func registeredHandler(t *testing.T, f *testFlock, handler InvocationHandler) wamp.InvocationHandler {
-	t.Helper()
-	if _, err := f.RegisterDeviceFunction(bg, "create_case", handler); err != nil {
-		t.Fatal(err)
-	}
-	regs := f.own.allRegs()
-	return regs[len(regs)-1].Handler
-}
-
-// contextProbe registers a device function that reports the call context
-// it sees, and returns a function that invokes it with ctx and inv as the
-// connection does and returns that context.
-func contextProbe(t *testing.T, f *testFlock) func(ctx context.Context, inv *Invocation) *CallContext {
-	t.Helper()
-	seen := make(chan *CallContext, 1)
-	invoke := registeredHandler(t, f, func(ctx context.Context, _ *Invocation) (any, error) {
-		seen <- CallContextFrom(ctx)
-		return "ok", nil
-	})
-	return func(ctx context.Context, inv *Invocation) *CallContext {
-		t.Helper()
-		if value, err := invoke(ctx, inv); err != nil || value != "ok" {
-			t.Fatalf("invoke: %#v, %v", value, err)
-		}
-		return recv(t, seen, "the call context")
-	}
-}
-
-func TestOutsideAnyHandlerThereIsNoCallContext(t *testing.T) {
-	if c := CallContextFrom(bg); c != nil {
-		t.Errorf("context %#v", c)
-	}
-	//nolint:staticcheck // SA1012: a nil ctx is answered with nil, not a panic
-	if c := CallContextFrom(nil); c != nil {
-		t.Errorf("context of nil %#v", c)
-	}
-}
-
-func TestAHandlerInvokedWithTheTraceGetsTheCallContext(t *testing.T) {
-	f := flock(t)
-	type seen struct {
-		title       any
-		direct      *CallContext
-		derived     *CallContext
-		inGoroutine *CallContext
-	}
-	got := make(chan seen, 1)
-	invoke := registeredHandler(t, f, func(ctx context.Context, inv *Invocation) (any, error) {
-		derived, cancel := context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		inGoroutine := make(chan *CallContext, 1)
-		go func() { inGoroutine <- CallContextFrom(derived) }()
-		got <- seen{inv.Args[0], CallContextFrom(ctx), CallContextFrom(derived), <-inGoroutine}
-		return "ok", nil
-	})
-
-	inv := &Invocation{Procedure: "10.12.20.DEV.create_case", Args: []any{"Pump leaks"},
-		Kwargs: map[string]any{"priority": "high"}, Details: map[string]any{"x_ironflock_trace": testTrace, "caller_authrole": "app"}}
-	value, err := invoke(bg, inv)
-	if err != nil || value != "ok" {
-		t.Fatalf("invoke: %v, %v", value, err)
-	}
-	s := recv(t, got, "what the handler saw")
-	want := &CallContext{ConversationID: "conv-1", Agent: "case"}
-	if s.title != "Pump leaks" || !reflect.DeepEqual(s.direct, want) || !reflect.DeepEqual(s.derived, want) ||
-		!reflect.DeepEqual(s.inGoroutine, want) {
-		t.Errorf("seen %#v, want %#v everywhere", s, want)
-	}
-	// The handler's arguments do not change.
-	if !reflect.DeepEqual(inv.Args, []any{"Pump leaks"}) || !reflect.DeepEqual(inv.Kwargs, map[string]any{"priority": "high"}) {
-		t.Errorf("invocation %#v", inv)
-	}
-	if c := CallContextFrom(bg); c != nil {
-		t.Errorf("the context leaked past the call: %#v", c)
-	}
-}
-
-func TestAHandlerInvokedWithoutTheTraceHasNoCallContext(t *testing.T) {
-	probe := contextProbe(t, flock(t))
-	for _, details := range []map[string]any{nil, {}, {"caller_authrole": "app"}} {
-		if c := probe(bg, &Invocation{Details: details}); c != nil {
-			t.Errorf("details %#v: %#v", details, c)
-		}
-	}
-}
-
-// The ctx the connection hands the handler is never one with a call context,
-// but if it were, an invocation without the trace still has none: the call
-// context is the invocation's own.
-func TestAnAmbientCallContextDoesNotLeakIntoACallWithoutTheTrace(t *testing.T) {
-	probe := contextProbe(t, flock(t))
-	ambient := withCallContext(bg, &Invocation{Details: map[string]any{"x_ironflock_trace": testTrace}})
-	if CallContextFrom(ambient) == nil {
-		t.Fatal("no ambient context")
-	}
-	if c := probe(ambient, &Invocation{}); c != nil {
-		t.Errorf("without the trace: %#v", c)
-	}
-	other := map[string]any{"x_ironflock_trace": map[string]any{"conversation_id": "conv-2", "agent": "router"}}
-	if c, want := probe(ambient, &Invocation{Details: other}), (&CallContext{ConversationID: "conv-2", Agent: "router"}); !reflect.DeepEqual(c, want) {
-		t.Errorf("with another trace: %#v, want %#v", c, want)
-	}
-}
-
-func TestCallsWithAndWithoutTheTraceDoNotMix(t *testing.T) {
-	f := flock(t)
-	release := make(chan struct{})
-	type outcome struct {
-		name string
-		c    *CallContext
-	}
-	results := make(chan outcome, 3)
-	invoke := registeredHandler(t, f, func(ctx context.Context, inv *Invocation) (any, error) {
-		<-release
-		results <- outcome{inv.Args[0].(string), CallContextFrom(ctx)}
-		return nil, nil
-	})
-	invocations := map[string]map[string]any{
-		"traced": {"x_ironflock_trace": testTrace},
-		"plain":  nil,
-		"other":  {"x_ironflock_trace": map[string]any{"conversation_id": "conv-2", "agent": "router"}},
-	}
-	for name, details := range invocations {
-		go func() { _, _ = invoke(bg, &Invocation{Args: []any{name}, Details: details}) }()
-	}
-	close(release)
-	want := map[string]*CallContext{
-		"traced": {ConversationID: "conv-1", Agent: "case"},
-		"plain":  nil,
-		"other":  {ConversationID: "conv-2", Agent: "router"},
-	}
-	for range invocations {
-		r := recv(t, results, "a result")
-		if !reflect.DeepEqual(r.c, want[r.name]) {
-			t.Errorf("%s: %#v, want %#v", r.name, r.c, want[r.name])
-		}
-	}
-}
-
-func TestAMalformedTraceGivesNoCallContext(t *testing.T) {
-	probe := contextProbe(t, flock(t))
-	for _, trace := range []any{"conv-1", []any{"conv-1"}, map[string]any{"agent": "case"},
-		map[string]any{"conversation_id": ""}, map[string]any{"conversation_id": int64(1)}, nil} {
-		if c := probe(bg, &Invocation{Details: map[string]any{"x_ironflock_trace": trace}}); c != nil {
-			t.Errorf("trace %#v: %#v", trace, c)
-		}
-	}
-}
-
-func TestATraceWithoutAgentGivesAnEmptyAgent(t *testing.T) {
-	probe := contextProbe(t, flock(t))
-	for _, agent := range []any{nil, int64(5)} {
-		trace := map[string]any{"conversation_id": "conv-1"}
-		if agent != nil {
-			trace["agent"] = agent
-		}
-		c := probe(bg, &Invocation{Details: map[string]any{"x_ironflock_trace": trace}})
-		if want := (&CallContext{ConversationID: "conv-1"}); !reflect.DeepEqual(c, want) {
-			t.Errorf("agent %#v: %#v, want %#v", agent, c, want)
-		}
-	}
-}
-
-func TestCallContextFromReturnsACopy(t *testing.T) {
-	f := flock(t)
-	seen := make(chan *CallContext, 1)
-	invoke := registeredHandler(t, f, func(ctx context.Context, _ *Invocation) (any, error) {
-		CallContextFrom(ctx).ConversationID = "changed"
-		seen <- CallContextFrom(ctx)
-		return nil, nil
-	})
-	if _, err := invoke(bg, &Invocation{Details: map[string]any{"x_ironflock_trace": testTrace}}); err != nil {
-		t.Fatal(err)
-	}
-	if c, want := recv(t, seen, "the call context"), (&CallContext{ConversationID: "conv-1", Agent: "case"}); !reflect.DeepEqual(c, want) {
-		t.Errorf("%#v, want %#v", c, want)
-	}
-}
-
-// What a handler returns is still converted when the trace is set.
-func TestATracedHandlersResultIsStillConverted(t *testing.T) {
-	f := flock(t)
-	when := time.Date(2026, 11, 30, 12, 0, 0, 0, time.FixedZone("CET", 3600))
-	invoke := registeredHandler(t, f, func(context.Context, *Invocation) (any, error) { return when, nil })
-	value, err := invoke(bg, &Invocation{Details: map[string]any{"x_ironflock_trace": testTrace}})
-	if err != nil || value != "2026-11-30T11:00:00Z" {
-		t.Errorf("%#v, %v", value, err)
 	}
 }
