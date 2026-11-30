@@ -165,10 +165,6 @@ func (f *IronFlock) CallFunction(ctx context.Context, deviceKey int, topic strin
 // is answered with wamp.error.runtime_error naming the reason, and logged as
 // an error here.
 //
-// When an AI agent's tool call invokes the function, CallContextFrom(ctx)
-// in the handler returns the AI conversation the call belongs to; nil
-// otherwise. The handler's arguments do not change.
-//
 // RegisterDeviceFunction waits up to the reconnect window (see
 // WithReconnectWindow) for a connection, as Subscribe does, and is not
 // retried; without a window it waits 10s.
@@ -198,14 +194,12 @@ func (f *IronFlock) RegisterDeviceFunction(ctx context.Context, topic string, ha
 	return reg, nil
 }
 
-// normalizedHandler wraps handler, the handler of procedure, so that it runs
-// with the invocation's call context in its ctx (see CallContextFrom), and
-// what it returns is sent as normalize converts payloads
-// (wamp.Connection.Register sends a handler's values as they are; see
-// RegisterDeviceFunction).
+// normalizedHandler wraps handler, the handler of procedure, so that what it
+// returns is sent as normalize converts payloads (wamp.Connection.Register
+// sends a handler's values as they are; see RegisterDeviceFunction).
 func (f *IronFlock) normalizedHandler(procedure string, handler InvocationHandler) InvocationHandler {
 	return func(ctx context.Context, inv *Invocation) (any, error) {
-		value, err := handler(withCallContext(ctx, inv), inv)
+		value, err := handler(ctx, inv)
 		value, err, unsendable := normalizeReturn(value, err)
 		if unsendable != nil {
 			msg := fmt.Sprintf("the result of procedure '%s' cannot be sent: %v", procedure, unsendable)

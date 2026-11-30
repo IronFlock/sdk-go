@@ -18,11 +18,6 @@ const (
 	aiCancelProcedure = "sys.ai.conversation.cancel"
 )
 
-// traceDetail is the INVOCATION detail in which the platform names the AI
-// conversation a device function is called for: {"conversation_id": ...,
-// "agent": ...}. The platform sets it on the tool calls of its AI agents.
-const traceDetail = "x_ironflock_trace"
-
 // ConversationOptions are the optional parts of a conversation that
 // CreateConversation starts. Values are converted like any payload (see
 // Kwargs). A nil map is not sent.
@@ -268,68 +263,4 @@ func count(v any) int64 {
 		}
 	}
 	return 0
-}
-
-// CallContext names the AI conversation a call of a device function belongs
-// to (see CallContextFrom).
-type CallContext struct {
-	// ConversationID is the conversation the person or the app started, also
-	// when an agent it delegated to made the call, so it matches
-	// conversation_id in ai-conversations and ai-messages.
-	ConversationID string
-	// Agent is the calling agent's name as the app's ai-template.yml
-	// declares it (e.g. "case"), or "router" for the IronFlock assistant;
-	// "" when the platform names none.
-	Agent string
-}
-
-// callContextKey is the context key of the *CallContext of an invocation.
-type callContextKey struct{}
-
-// CallContextFrom returns the AI conversation the running call of a device
-// function belongs to: inside a handler registered with
-// RegisterDeviceFunction (or its aliases), called by an AI agent's tool
-// call, pass it the ctx the handler got. The platform sets the value.
-//
-// It returns nil for any other ctx, and inside a handler that was not called
-// by an AI agent (a board's action, another device, a direct call). The
-// handler's own arguments do not change. Goroutines the handler starts with
-// that ctx (or one derived from it) see the same context; each call returns
-// a new value.
-func CallContextFrom(ctx context.Context) *CallContext {
-	if ctx == nil {
-		return nil
-	}
-	c, _ := ctx.Value(callContextKey{}).(*CallContext)
-	if c == nil {
-		return nil
-	}
-	cc := *c
-	return &cc
-}
-
-// withCallContext returns ctx carrying the call context of inv, taken from
-// its detail x_ironflock_trace — or no call context, also when ctx carried
-// one already.
-func withCallContext(ctx context.Context, inv *Invocation) context.Context {
-	var c *CallContext
-	if inv != nil {
-		c = callContextOf(inv.Details[traceDetail])
-	}
-	return context.WithValue(ctx, callContextKey{}, c)
-}
-
-// callContextOf reads a trace detail: nil unless it is an object with a
-// non-empty conversation_id string.
-func callContextOf(trace any) *CallContext {
-	m, ok := trace.(map[string]any)
-	if !ok {
-		return nil
-	}
-	id, _ := m["conversation_id"].(string)
-	if id == "" {
-		return nil
-	}
-	agent, _ := m["agent"].(string)
-	return &CallContext{ConversationID: id, Agent: agent}
 }
