@@ -795,6 +795,10 @@ func gatedOps() []gatedOp {
 			_, err := f.ListConsumableApps(bg)
 			return err
 		}},
+		{"GetUserNames", plainOp, func(f *testFlock) error {
+			_, err := f.GetUserNames(bg, []string{"17"})
+			return err
+		}},
 		{"ConnectToApp", plainOp, func(f *testFlock) error {
 			_, err := f.ConnectToApp(bg, "weatherstation")
 			return err
@@ -815,6 +819,8 @@ func answerServices(c *fakeConn) {
 			return resultOf(resolveResult()), nil
 		case uriAppAccessList:
 			return resultOf(listResult()), nil
+		case uriUsersNames:
+			return resultOf(map[string]any{"users": []any{}}), nil
 		case aiCreateProcedure:
 			return resultOf(map[string]any{"conversation_id": "conv-1"}), nil
 		case aiSendProcedure:

@@ -188,8 +188,8 @@ func WithCredentials(authID, secret string) Option {
 // Default 60s (DefaultReconnectWindow). 0 turns the window off: these
 // operations then behave exactly like all other operations — they wait 10s
 // for the connection (before Start as well) and are not retried. Other
-// operations (Call, CallDeviceFunction, SetDeviceLocation, cross-app
-// discovery and opens, file calls) always do that. A negative d makes New
+// operations (Call, CallDeviceFunction, SetDeviceLocation, GetUserNames,
+// cross-app discovery and opens, file calls) always do that. A negative d makes New
 // fail with an error wrapping ErrInvalidArgument.
 func WithReconnectWindow(d time.Duration) Option {
 	return func(c *config) { c.reconnectWindow = d }
@@ -260,6 +260,9 @@ type IronFlock struct {
 	stopped    bool
 	files      *filestore.FileStore
 	consumed   map[string]*consumedEntry
+	// portsWithoutAddress are the port variables GetRemoteAccessURLForPort
+	// has logged as missing (see notePort).
+	portsWithoutAddress map[string]bool
 	// stopDone is closed when the first Stop has finished; nil before it.
 	stopDone chan struct{}
 

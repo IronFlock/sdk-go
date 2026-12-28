@@ -665,6 +665,20 @@ A tcp/udp URL carries the public port the tunnel assigned, which the device agen
 `remotePortEnvironment` names the variable to read instead — the template's own `remote_port_environment`,
 which older agents need.
 
+**A tcp or udp port starts switched off.** It stays off until a person with the "Manage network" right
+on the device switches it on in Studio. A port that was never on has no public port, so the result is `false`.
+The SDK cannot tell this from a tunnel that is not up yet or a port that `port-template.yml` does not declare, so
+it logs a warning that names these reasons, once until the port has an address. Tell your app's user, and call again later: the address
+is there soon after somebody switched the port on, without a restart. A port that was on before and is switched
+off can keep its last address here, so a URL is no proof that the port can be reached.
+
+```go
+url, ok := ifl.GetRemoteAccessURLForPort(5900, "tcp", "")
+if !ok {
+	log.Print("Port 5900 has no address yet. It may have to be switched on in IronFlock Studio.")
+}
+```
+
 The stage is the one of the realm the app joins (`ENV`: `PROD` is production, anything else development). In a
 DEV container the http(s) URL is the development run's own tunnel, whose label ends in `-dev`, so it never
 collides with the PROD install of the same app on this device:
@@ -828,6 +842,53 @@ The error codes are those above: `NO_GRANT` when `alarms` is not declared in `co
 not granted it, `PROVIDER_NOT_INSTALLED` when the call asks for `Stage: "dev"` (or the platform has no alarms
 backend in the project yet), `PRIVATE_TABLE` for a table other than `alarms` and `alarm_events`, and
 `NOT_AUTHORIZED` when the router refuses the connection.
+
+## Names of People
+
+### `GetUserNames(ctx, accountIDs []string) ([]UserName, error)`
+
+The names of the people behind account IDs your app knows, to show "saved by Ada Lovelace". The `authid` of a row
+a person saved is such an ID.
+
+```go
+names, err := ifl.GetUserNames(ctx, []string{"17", "18"})
+if errors.Is(err, ironflock.ErrPlatformTooOld) {
+	log.Print("this platform cannot look up names yet: showing the IDs")
+} else if err != nil {
+	return err
+}
+for _, n := range names {
+	log.Printf("%s: %s %s (%s)", n.AccountID, n.Firstname, n.Lastname, n.Username)
+}
+```
+
+| Field of `UserName` | Value |
+|---------------------|-------|
+| `AccountID` | The ID the name was asked for |
+| `Username` | The IronFlock username. Empty for the few old accounts whose username is an e-mail address |
+| `Firstname`, `Lastname` | As the person entered them, may be empty |
+| `Pending` | True while a person who was invited by e-mail has not signed up. All three names are empty until then |
+
+- **Only people who can open your app have an entry.** Every other ID is left out, and that is not an error: an
+  account that cannot open the app (any more), a deleted one, and a value that is no account ID, such as the
+  `authid` of a row a device wrote. So you can pass on the `authid` values of your rows as they are. The order
+  means nothing, and an ID given twice has one entry.
+- **A name is for showing.** It never decides who somebody is or what they may do: that is the account ID.
+- **Keep the names in a table of your own.** The SDK keeps none. Ask when your app meets an ID it does not know,
+  and ask again now and then, because names change and people lose access. A board shows the names from that table.
+  [examples/user_names](examples/user_names) does this.
+- **Limits.** The platform takes 200 IDs in a call; the SDK sends a longer list in several calls. It takes 120 calls
+  a minute for an app in one project and stage, those of all its devices together.
+
+It waits up to 10 s for a connection and is not retried. If one of several calls fails, you get the error and no
+names. Errors are an `*OperationError` around the platform's refusal; branch on `ironflock.WampURI(err)`:
+
+| Error | Meaning |
+|-------|---------|
+| `URIUsersRateLimited` | Too many calls in this minute |
+| `URIUsersUnavailable` | The platform cannot read the names now: try again later |
+| `wamp.error.invalid_argument` | The platform does not accept the call; the message says why (also for a moment while the app's data backend starts) |
+| `ironflock.ErrPlatformTooOld` (`errors.Is`) | The platform the device belongs to cannot look up names yet, such as an appliance that has not been updated. It can be updated while your app runs, so ask again at the next occasion |
 
 ## AI Conversations
 
@@ -1075,6 +1136,7 @@ connection. A refused action fails with `wamp.error.not_authorized` (`ironflock.
 | `<SWARM_KEY>.<DEVICE_KEY>.<APP_KEY>.<STAGE>.<name>` | register (single), call, publish | `RegisterDeviceFunction`, `CallDeviceFunction` |
 | `append.…`, `appendBulk.…`, `history.transformed.…`, `secret.reveal.…`, `secret.verify.…`, `transform.refresh.<transform>`, `files.read.…`, `files.write.…` | call (the SDK calls them) | table writes (`PublishToTable` and `ReportError` included), history, secret, `RefreshTransform` and file APIs |
 | `sys.appaccess.list`, `sys.appaccess.resolve` | call | `ListConsumableApps`, `ConnectToApp`, `ConnectToAllApps` |
+| `sys.users.names` | call | `GetUserNames` |
 | `sys.ai.conversation.create`, `sys.ai.conversation.send`, `sys.ai.conversation.cancel` | call | `CreateConversation`, `SendPrompt`, `CancelConversation` |
 
 **Identity-checked names.** Names that start with a digit — the table write topics and the device-function
@@ -1085,7 +1147,7 @@ four segments. Publish and call need only your realm's swarm key: a row publishe
 app key is accepted, but reaches no data backend and is lost. Apps cannot subscribe to these names. Let the SDK
 build these URIs (`RegisterDeviceFunction`, `CallDeviceFunction`), and write rows with the table methods.
 
-**Reserved names.** The router refuses `sys.` apart from the cross-app and AI conversation procedures above, and
+**Reserved names.** The router refuses `sys.` apart from the cross-app, names and AI conversation procedures above, and
 `wamp.` apart from `wamp.session.get` (the JavaScript SDK's heartbeat). The other names in the table belong to the platform:
 do not start your own names with a digit, `bulk.`, `transformed.`, `databackend.errors.`, `files.`, `append.`,
 `appendBulk.`, `history.`, `secret.` or `transform.`. Every other first segment is your app's own topic space. Nobody
@@ -1127,7 +1189,7 @@ once: a row published while the data backend restarted was lost.)
 aliases) wait for the connection within the reconnect window too, so a short outage does not make them fail;
 they are not retried. A subscription or registration made is restored after every later reconnect.
 
-Every other operation — `Call`, `CallDeviceFunction`, `SetDeviceLocation`, cross-app discovery and opens, and
+Every other operation — `Call`, `CallDeviceFunction`, `SetDeviceLocation`, `GetUserNames`, cross-app discovery and opens, and
 file calls — waits up to 10 s for a connection and is not retried. An operation issued before `Start` waits for
 `Start` within the same time (the reconnect window, or 10 s). When the time is up, the operation fails with an
 error wrapping `wamp.ErrNotConnected`, whose message names the wait in seconds.
@@ -1146,6 +1208,7 @@ connection (see [Handles](#handles)).
 | `ironflock.ErrInvalidArgument` | `errors.Is` | Invalid parameters (the Python SDK's `ValueError`), reported before anything is sent — also an invalid option, such as a negative `WithReconnectWindow`, which `New` refuses |
 | `ironflock.ErrMissingConfig` | `errors.Is` | Identity the operation needs is missing: the serial number (`New`), `SWARM_KEY` or `APP_KEY` (`Start`, table operations), a device key (device functions) |
 | `ironflock.ErrAlreadyStarted` | `errors.Is` | `Start` or `Run` on an instance that is started or starting |
+| `ironflock.ErrPlatformTooOld` | `errors.Is` | The platform does not have the function yet (`GetUserNames`): it has to be updated |
 | `wamp.ErrNotConnected` | `errors.Is` | No connection within the operation's wait (see [Connection reliability](#connection-reliability)) |
 | `wamp.ErrStopped` | `errors.Is` | Stopped for good: an operation, `Start` or `ConnectToApp` after `Stop` or interrupted by it, or a consumed app after `Close` or a revoked grant |
 | `wamp.ErrNotConfigured` | `errors.Is` | `ifl.Connection()` used before `Start` configured it (the `IronFlock` methods wait for `Start` instead) |

@@ -255,6 +255,55 @@ func TestRemoteAccessURLPicksUpAPortAnnouncedAfterTheStart(t *testing.T) {
 	}
 }
 
+// A tcp/udp port that is off has no remote port. The result says that there is
+// no address, and the log says in plain words why that may be: once, however
+// often the app asks, and again only after the port had an address.
+func TestRemoteAccessURLSaysThatAPortMayBeOff(t *testing.T) {
+	f := remoteFlock(t, nil)
+	port := filepath.Join(os.Getenv("IRONFLOCK_ENV_DIR"), "REMOTE_PORT_FOR_5000.txt")
+	ask := func(want string) {
+		t.Helper()
+		for range 3 {
+			if got, ok := f.GetRemoteAccessURLForPort(5000, "tcp", ""); got != want || ok != (want != "") {
+				t.Fatalf("got %q, %v; want %q", got, ok, want)
+			}
+		}
+	}
+	said := func(want int) {
+		t.Helper()
+		if n := strings.Count(f.logs.String(), "has no remote address now"); n != want {
+			t.Fatalf("said %d times, want %d:\n%s", n, want, f.logs)
+		}
+	}
+
+	ask("")
+	said(1)
+	mustContain(t, f.logs.String(), "level=WARN", "Port 5000 (tcp)", "REMOTE_PORT_FOR_5000 holds no port", "may be switched off", "Manage network")
+
+	// Somebody switches it on, and off again.
+	if err := os.WriteFile(port, []byte("30012"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ask("tcp://app.ironflock.com:30012")
+	said(1)
+	if err := os.Remove(port); err != nil {
+		t.Fatal(err)
+	}
+	ask("")
+	said(2)
+
+	// Each port for itself.
+	f.GetRemoteAccessURLForPort(5001, "udp", "MEDIA_PORT")
+	said(3)
+	mustContain(t, f.logs.String(), "Port 5001 (udp)", "MEDIA_PORT holds no port")
+
+	// An http port has its address without a remote port.
+	if _, ok := f.GetRemoteAccessURLForPort(8080, "http", ""); !ok {
+		t.Error("no URL for the http port")
+	}
+	said(3)
+}
+
 func TestRemoteAccessURLWithoutEnvDirFallsBackToTheEnvironment(t *testing.T) {
 	f := remoteFlock(t, map[string]string{"IRONFLOCK_ENV_DIR": "/definitely/not/here", "MY_TCP_PORT": "30012"})
 	if got, _ := f.GetRemoteAccessURLForPort(5000, "tcp", "MY_TCP_PORT"); got != "tcp://app.ironflock.com:30012" {
