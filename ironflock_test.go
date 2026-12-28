@@ -19,6 +19,26 @@ import (
 	"github.com/ironflock/sdk-go/wamp"
 )
 
+// The agent writes the file at every start of the app; a container that is
+// used again, not created anew, keeps the environment it was created with.
+func TestDeviceTimeZoneIsTheAgentsFileThenTheEnvironment(t *testing.T) {
+	f := unstartedFlock(t)
+	if got := f.DeviceTimeZone(); got != "" {
+		t.Errorf("unknown zone = %q", got)
+	}
+	t.Setenv("DEVICE_TIME_ZONE", "Etc/UTC")
+	if got := f.DeviceTimeZone(); got != "Etc/UTC" {
+		t.Errorf("from the environment = %q", got)
+	}
+	file := filepath.Join(os.Getenv("IRONFLOCK_ENV_DIR"), "DEVICE_TIME_ZONE.txt")
+	if err := os.WriteFile(file, []byte("Europe/Berlin"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.DeviceTimeZone(); got != "Europe/Berlin" {
+		t.Errorf("from the file = %q", got)
+	}
+}
+
 func TestNewReadsTheInjectedEnvironment(t *testing.T) {
 	f := unstartedFlock(t)
 	if got := f.SerialNumber(); got != "test-serial-123" {
@@ -775,6 +795,10 @@ func gatedOps() []gatedOp {
 			_, err := f.ListConsumableApps(bg)
 			return err
 		}},
+		{"GetUserNames", plainOp, func(f *testFlock) error {
+			_, err := f.GetUserNames(bg, []string{"17"})
+			return err
+		}},
 		{"ConnectToApp", plainOp, func(f *testFlock) error {
 			_, err := f.ConnectToApp(bg, "weatherstation")
 			return err
@@ -795,6 +819,8 @@ func answerServices(c *fakeConn) {
 			return resultOf(resolveResult()), nil
 		case uriAppAccessList:
 			return resultOf(listResult()), nil
+		case uriUsersNames:
+			return resultOf(map[string]any{"users": []any{}}), nil
 		case aiCreateProcedure:
 			return resultOf(map[string]any{"conversation_id": "conv-1"}), nil
 		case aiSendProcedure:

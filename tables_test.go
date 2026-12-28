@@ -610,6 +610,33 @@ func TestReportErrorAppendsAnAppTaggedRow(t *testing.T) {
 	}
 }
 
+func TestReportErrorAddressesAMessage(t *testing.T) {
+	f := flock(t)
+	row := func(o ReportErrorOptions) map[string]any {
+		t.Helper()
+		if _, err := f.ReportError(bg, "refused", o); err != nil {
+			t.Fatal(err)
+		}
+		return f.own.lastCall(t).Args[0].(map[string]any)
+	}
+
+	got := row(ReportErrorOptions{Scope: "line-3", Recipient: "42", TimeZone: "Europe/Berlin", Tsp: "2026-01-01T00:00:00Z"})
+	want := map[string]any{
+		"tsp": "2026-01-01T00:00:00Z", "msg": "refused", "user_message": "refused", "source": "app", "level": "error",
+		"scope": "line-3", "recipient": "42", "time_zone": "Europe/Berlin",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("row %#v\nwant %#v", got, want)
+	}
+
+	// An empty recipient would be nobody's message: no filter for "everyone"
+	// or for a person matches it.
+	got = row(ReportErrorOptions{Scope: "line-3"})
+	if got["scope"] != "line-3" || len(got) != 6 {
+		t.Errorf("only the scope given: %#v", got)
+	}
+}
+
 // The board's toast knows success, error, info and warning: a row with "warn"
 // showed as info.
 func TestReportErrorSendsTheOldWarnSpellingAsWarning(t *testing.T) {

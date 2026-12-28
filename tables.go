@@ -268,6 +268,20 @@ type ReportErrorOptions struct {
 	Tsp string
 	// UserMessage is the operator-facing text boards show (default: msg).
 	UserMessage string
+	// Scope is what the message is about, such as the ID of a line: the row's
+	// scope column, which a board can filter by. Left out of the row when
+	// empty, as Recipient and TimeZone are.
+	Scope string
+	// Recipient is the account ID of the person the message is for: the
+	// authid of a row that person saved, passed on as it is. It is the row's
+	// recipient column; a board shows a person the messages to everyone and
+	// to them with the filter "recipient IS NULL" or "recipient IS CURRENT
+	// USER". That is no protection: whoever may read the board's data can
+	// read every row.
+	Recipient string
+	// TimeZone is the zone in which boards show the message's time, as an
+	// IANA name such as "Europe/Berlin": the row's time_zone column.
+	TimeZone string
 }
 
 // errorTimestampLayout is the default tsp of ReportError: RFC 3339 in UTC
@@ -284,8 +298,10 @@ const errorTimestampLayout = "2006-01-02T15:04:05.000Z07:00"
 // without opts.Append (ironflock-go 1.9.1 and earlier published the row
 // without Append, and returned a nil Result).
 //
-// The row is {"tsp", "msg", "user_message", "source": "app", "level"}. Only
-// the first opts value is used.
+// The row is {"tsp", "msg", "user_message", "source": "app", "level"}, plus
+// "scope", "recipient" and "time_zone" when they are given. A data service
+// that does not know those three yet stores the message without them. Only the
+// first opts value is used.
 func (f *IronFlock) ReportError(ctx context.Context, errOrMsg any, opts ...ReportErrorOptions) (*Result, error) {
 	if errOrMsg == nil {
 		return nil, invalidf("ReportError needs an error or a message")
@@ -313,6 +329,13 @@ func (f *IronFlock) ReportError(ctx context.Context, errOrMsg any, opts ...Repor
 		row["level"] = string(LevelError)
 	case "warn":
 		row["level"] = string(LevelWarning)
+	}
+	for column, value := range map[string]string{
+		"scope": o.Scope, "recipient": o.Recipient, "time_zone": o.TimeZone,
+	} {
+		if value != "" {
+			row[column] = value
+		}
 	}
 	verb := "Publish to"
 	if o.Append {

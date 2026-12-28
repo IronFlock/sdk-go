@@ -52,6 +52,16 @@ const maxDNSLabelLength = 63
 // remote_port_environment, which agents before 0.19.8 need. A port of 0 has
 // not been assigned yet.
 //
+// A tcp or udp port starts switched off: it stays off until a person with
+// the "Manage network" right on the device switches it on in Studio. A port that was never on has no remote port, so the result is
+// false. The SDK cannot tell this from a tunnel that is not up yet or a port
+// that port-template.yml does not declare, so it logs a warning that names
+// these reasons, once until the port has an address. Tell the app's user that the port may have to be
+// switched on, and call again later: the address is there soon after
+// somebody did, without a restart. A port that was on before and is switched
+// off can keep its last address here, so a URL is no proof that the port can
+// be reached.
+//
 // Where TUNNEL_DOMAIN is unset or empty (no device agent, or one before
 // 0.19.2), the domain is app.ironflock.com. On an edge device of an appliance
 // installed without a domain (plain mode) the agent injects
@@ -85,6 +95,9 @@ func (f *IronFlock) GetRemoteAccessURLForPort(port int, protocol, remotePortEnvi
 		remotePort, err := env.Lookup(name)
 		env.WarnUnreadable(f.log, err)
 		p, ok := assignedPort(remotePort)
+		if err == nil {
+			f.notePort(port, protocol, name, ok)
+		}
 		if !ok {
 			return "", false
 		}
@@ -111,6 +124,29 @@ func (f *IronFlock) GetRemoteAccessURLForPort(port int, protocol, remotePortEnvi
 		return "", false
 	}
 	return fmt.Sprintf("https://%s.%s", label, tunnelDomain()), true
+}
+
+// notePort logs why a tcp/udp port may have no address, when the device agent
+// announces no remote port for it under name. It says so once, and again only
+// after the port had an address in between: apps ask again and again.
+func (f *IronFlock) notePort(port int, protocol, name string, assigned bool) {
+	f.mu.Lock()
+	noted := f.portsWithoutAddress[name]
+	if assigned {
+		delete(f.portsWithoutAddress, name)
+	} else {
+		if f.portsWithoutAddress == nil {
+			f.portsWithoutAddress = make(map[string]bool)
+		}
+		f.portsWithoutAddress[name] = true
+	}
+	f.mu.Unlock()
+	if assigned || noted {
+		return
+	}
+	f.log.Warn(fmt.Sprintf("Port %d (%s) has no remote address now (%s holds no port). The port may be switched off: "+
+		"a person with the \"Manage network\" right on the device can switch it on in IronFlock Studio. "+
+		"Or its tunnel is not up yet, or port-template.yml does not declare the port.", port, protocol, name))
 }
 
 // assignedPort returns the remote port an announced value names: none when

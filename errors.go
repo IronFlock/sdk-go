@@ -24,6 +24,13 @@ var ErrMissingConfig = errors.New("ironflock: missing configuration")
 // started already or whose Start is still running.
 var ErrAlreadyStarted = errors.New("ironflock: Start called while already started")
 
+// ErrPlatformTooOld is wrapped by the error of an operation the IronFlock
+// platform the device belongs to does not have yet, such as GetUserNames on
+// an appliance that has not been updated. The platform can be updated while
+// the app runs, so ask again at the next occasion rather than giving up for
+// good. Test with errors.Is.
+var ErrPlatformTooOld = errors.New("ironflock: the platform does not have this function yet")
+
 // sdkError is an error the SDK raises itself, before any router traffic: a
 // message classified by one or more of the sentinel errors above.
 type sdkError struct {
@@ -267,6 +274,23 @@ const (
 	// conversation. Temporary: try again later.
 	URIAIUnavailable = "ironflock.ai.unavailable"
 )
+
+// Refusals of GetUserNames. It fails with an *OperationError around a
+// *WampError carrying one of these URIs (and the reason as its first
+// argument): branch on WampURI(err). The SDK retries none of them.
+const (
+	// URIUsersRateLimited: beyond 120 calls a minute, counted for the app in
+	// one project and stage over all its devices. Keep the names in a table
+	// instead of asking for each use.
+	URIUsersRateLimited = "sys.users.error.rate_limited"
+	// URIUsersUnavailable: the platform cannot read the names now.
+	// Temporary: try again later.
+	URIUsersUnavailable = "sys.users.error.unavailable"
+)
+
+// userNamesHint is the message of GetUserNames on a platform that does not
+// have the lookup (ErrPlatformTooOld).
+const userNamesHint = "IronFlock cannot look up the names of people for this app. Update the platform, or the device agent if the app has no credential of its own (APP_AUTH_ID)."
 
 // historyFailed wraps a failed history-style RPC, spelling out the
 // not-registered case. A non-empty hint (secretRPCHint, transformRefreshHint,

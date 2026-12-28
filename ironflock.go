@@ -188,8 +188,8 @@ func WithCredentials(authID, secret string) Option {
 // Default 60s (DefaultReconnectWindow). 0 turns the window off: these
 // operations then behave exactly like all other operations — they wait 10s
 // for the connection (before Start as well) and are not retried. Other
-// operations (Call, CallDeviceFunction, SetDeviceLocation, cross-app
-// discovery and opens, file calls) always do that. A negative d makes New
+// operations (Call, CallDeviceFunction, SetDeviceLocation, GetUserNames,
+// cross-app discovery and opens, file calls) always do that. A negative d makes New
 // fail with an error wrapping ErrInvalidArgument.
 func WithReconnectWindow(d time.Duration) Option {
 	return func(c *config) { c.reconnectWindow = d }
@@ -260,6 +260,9 @@ type IronFlock struct {
 	stopped    bool
 	files      *filestore.FileStore
 	consumed   map[string]*consumedEntry
+	// portsWithoutAddress are the port variables GetRemoteAccessURLForPort
+	// has logged as missing (see notePort).
+	portsWithoutAddress map[string]bool
 	// stopDone is closed when the first Stop has finished; nil before it.
 	stopDone chan struct{}
 
@@ -419,6 +422,16 @@ func (f *IronFlock) DeviceKey() string { return f.deviceKey }
 
 // DeviceName returns the device name ("" when unknown).
 func (f *IronFlock) DeviceName() string { return f.deviceName }
+
+// DeviceTimeZone returns the time zone the device is set to, as an IANA name
+// such as "Europe/Berlin", or "" when the device does not tell it (or its
+// device agent does not pass it on yet). A device nobody set up usually says
+// "Etc/UTC". time.LoadLocation reads "" as UTC: check for it first.
+//
+// It is read from /data/env first, the DEVICE_TIME_ZONE environment variable
+// second: a container that is used again, not created anew, keeps the
+// environment it was created with.
+func (f *IronFlock) DeviceTimeZone() string { return env.ReadInjected("DEVICE_TIME_ZONE") }
 
 // AppName returns the app name ("" when unknown).
 func (f *IronFlock) AppName() string { return f.appName }

@@ -595,7 +595,7 @@ func newTestLogger() (*slog.Logger, *logBuffer) {
 
 // platformEnv lists every environment variable the root package reads.
 var platformEnv = []string{
-	"DEVICE_SERIAL_NUMBER", "DEVICE_NAME", "DEVICE_KEY", "APP_NAME", "SWARM_KEY", "APP_KEY", "ENV",
+	"DEVICE_SERIAL_NUMBER", "DEVICE_NAME", "DEVICE_KEY", "DEVICE_TIME_ZONE", "APP_NAME", "SWARM_KEY", "APP_KEY", "ENV",
 	"RESWARM_URL", "DEVICE_ENDPOINT_URL", "APP_AUTH_ID", "APP_AUTH_SECRET", "IRONFLOCK_ENV_DIR",
 	"STUDIO_URL", "TUNNEL_DOMAIN",
 }
