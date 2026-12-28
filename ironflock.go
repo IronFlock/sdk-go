@@ -420,6 +420,16 @@ func (f *IronFlock) DeviceKey() string { return f.deviceKey }
 // DeviceName returns the device name ("" when unknown).
 func (f *IronFlock) DeviceName() string { return f.deviceName }
 
+// DeviceTimeZone returns the time zone the device is set to, as an IANA name
+// such as "Europe/Berlin", or "" when the device does not tell it (or its
+// device agent does not pass it on yet). A device nobody set up usually says
+// "Etc/UTC". time.LoadLocation reads "" as UTC: check for it first.
+//
+// It is read from /data/env first, the DEVICE_TIME_ZONE environment variable
+// second: a container that is used again, not created anew, keeps the
+// environment it was created with.
+func (f *IronFlock) DeviceTimeZone() string { return env.ReadInjected("DEVICE_TIME_ZONE") }
+
 // AppName returns the app name ("" when unknown).
 func (f *IronFlock) AppName() string { return f.appName }
 

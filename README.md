@@ -157,8 +157,8 @@ Missing `DEVICE_KEY`, `APP_NAME`, `SWARM_KEY` or `APP_KEY` are logged as a warni
 them fail with an error wrapping `ironflock.ErrMissingConfig`. Without `SWARM_KEY` or `APP_KEY`, `Start` fails
 at once: the app's realm could never be joined.
 
-Only the per-app credential and the remote-access ports are read live, from `/data/env` (or the directory
-`IRONFLOCK_ENV_DIR` names); every other value comes from the environment the app started with. The agent keeps
+Only the per-app credential, the remote-access ports and the device's time zone are read from `/data/env` (or the
+directory `IRONFLOCK_ENV_DIR` names) first; every other value comes from the environment the app started with. The agent keeps
 `/data/env` up to date while the app runs. Older agents make it readable by root only: in a container there that
 runs as another user the SDK sees the values the container started with — no rotated credential, no changed
 remote-access port — and logs a warning once.
@@ -178,6 +178,7 @@ remote-access port — and logs a warning once.
 | `Connection() *wamp.Connection` | The underlying connection, for advanced use — see [Advanced usage](#advanced-usage) |
 | `Stage()` | The stage of the app's realm: `StageDevelopment` (`"DEV"`) or `StageProduction` (`"PROD"`). The cross-app API writes stages in lower case (`"dev"`, `"prod"`; `Stage.Lower()`) |
 | `SerialNumber()`, `DeviceKey()`, `DeviceName()`, `AppName()`, `SwarmKey()`, `AppKey()` | The resolved identity |
+| `DeviceTimeZone() string` | The time zone the device is set to, as an IANA name such as `"Europe/Berlin"` (`DEVICE_TIME_ZONE`). `""` when the device does not tell it or its device agent does not pass it on yet: check for it, `time.LoadLocation("")` is UTC. A device nobody set up usually says `"Etc/UTC"`, wherever it stands. A changed zone reaches the app when it is stopped and started again |
 
 ### `Publish(ctx, topic, args ...any) error`
 
@@ -273,7 +274,23 @@ ifl.ReportError(ctx, err)
 res, err := ifl.ReportError(ctx, "Calibration failed", ironflock.ReportErrorOptions{
 	UserMessage: "Please recalibrate", // operator-facing text (default: the message)
 })
+// A message about one line, for the person who saved the order
+ifl.ReportError(ctx, "The order was refused", ironflock.ReportErrorOptions{
+	Level:     ironflock.LevelWarning,
+	Scope:     "line-3",
+	Recipient: authid, // the authid of the row that person saved
+	TimeZone:  "Europe/Berlin",
+})
 ```
+
+`Scope` (what the message is about, such as the ID of a line), `Recipient` (the account ID of the person it is
+for) and `TimeZone` (the zone in which boards show its time, an IANA name) are the columns `scope`, `recipient`
+and `time_zone` of `error-logs`, left out of the row when empty. The recipient is the `authid` of a row that
+person saved, passed on as it is; on rows the app wrote, `authid` is the app itself and no person. A board
+chooses with its filters which messages it shows: `recipient IS NULL` or `recipient IS CURRENT USER` for the
+messages to everyone and to the person looking at it, `scope` for the line of its page. This is a choice of
+what is shown, not a protection: whoever may read the board's data can read every message. A data service that
+does not know the columns yet stores the message without them.
 
 ### `Subscribe(ctx, topic, handler, opts ...SubscribeOptions) (*Subscription, error)`
 
