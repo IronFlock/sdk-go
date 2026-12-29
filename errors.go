@@ -246,14 +246,24 @@ const transformRefreshHint = "The data backend registers it only for a transform
 	"the app's data backend is not running, or it predates on-demand transform refresh (update it)."
 
 // aiConversationHint replaces historyHint for the AI conversation
-// procedures (sys.ai.conversation.create, .send, .cancel), which the
-// platform's AI service registers. The Python SDK uses the same text.
+// procedures (sys.ai.conversation.create, .send, .cancel) and for
+// sys.ai.transcribe, which the platform's AI service registers. The Python
+// SDK uses the same text.
 const aiConversationHint = "The platform's AI service is not available."
 
-// Refusals of the platform's AI service. CreateConversation, SendPrompt and
-// CancelConversation fail with an *OperationError around a *WampError
-// carrying one of these URIs (and the reason as its first argument): branch
-// on WampURI(err). The SDK retries none of them.
+// noAppCredential is why the platform refuses a conversation procedure without
+// a reason to an app that signed in with the device's serial number alone. The
+// other SDKs use the same text.
+func noAppCredential(procedure string) string {
+	return "the platform refuses the procedure '" + procedure + "' to this app, because its container signed in " +
+		"without a credential of its own (APP_AUTH_ID). The device agent gives an app one from version " +
+		"0.20.14: update the agent if it is older, then restart the app."
+}
+
+// Refusals of the platform's AI service. CreateConversation, SendPrompt,
+// CancelConversation and TranscribeFile fail with an *OperationError around a
+// *WampError carrying one of these URIs (and the reason as its first
+// argument): branch on WampURI(err). The SDK retries none of them.
 const (
 	// URIAINotAMember: CreateConversation for an account that is not a
 	// member of the project, or a prompt to a conversation whose account is
@@ -268,11 +278,32 @@ const (
 	URIAIConversationNotFound = "ironflock.ai.conversation_not_found"
 	// URIAIRateLimited: beyond 10 conversation starts a minute, 30 prompts a
 	// minute or 5 conversations with a turn running at once, per app and
-	// stage.
+	// stage; TranscribeFile beyond 10 calls a minute, 3 at the same time or
+	// 600 minutes of recordings in any 60 minutes, per app and stage in a
+	// project, beyond 4 at the same time for all apps in the projects of one
+	// owner, beyond the limits of an appliance (3 at the same time, 20 calls a
+	// minute, 1,200 minutes in any 60 minutes), or while the speech service is
+	// busy.
 	URIAIRateLimited = "ironflock.ai.rate_limited"
 	// URIAIUnavailable: the AI service could not store or read the
-	// conversation. Temporary: try again later.
+	// conversation. Temporary: try again later. TranscribeFile fails with it
+	// while the speech service is not available, and on an appliance while its
+	// connection to the IronFlock cloud is off or interrupted.
 	URIAIUnavailable = "ironflock.ai.unavailable"
+	// URIAIFileNotFound: TranscribeFile for a file or a namespace that does
+	// not exist.
+	URIAIFileNotFound = "ironflock.ai.file_not_found"
+	// URIAINotAudio: TranscribeFile for a file that is no audio file, or none
+	// the platform can read.
+	URIAINotAudio = "ironflock.ai.not_audio"
+	// URIAIFileTooLarge: TranscribeFile for a file of more than 60 MiB.
+	URIAIFileTooLarge = "ironflock.ai.file_too_large"
+	// URIAIAudioTooLong: TranscribeFile for a recording of more than 60
+	// minutes.
+	URIAIAudioTooLong = "ironflock.ai.audio_too_long"
+	// URIAINoCredits: TranscribeFile while the project has no AI credits
+	// left.
+	URIAINoCredits = "ironflock.ai.no_credits"
 )
 
 // Refusals of GetUserNames. It fails with an *OperationError around a

@@ -1,19 +1,23 @@
 // Package wampx is what package ironflock needs of package wamp beyond its
 // public API: the join counter of a wamp.Connection, and running a function
 // in turn with the events of a wamp.DeliveryGroup. Table subscriptions use
-// both to catch up on the rows stored while the connection was down.
+// both to catch up on the rows stored while the connection was down. And the
+// limit for the answer to a call (see WithAnswerLimit), and how a connection
+// signed in (see SignedInWithSerial).
 //
 // Package wamp keeps a Joins in every Connection and binds the lookups (see
 // Bind) when it is initialized. Nothing here is public API.
 package wampx
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Joins counts the sessions a connection has joined and calls hooks once a
@@ -93,6 +97,10 @@ type Binding struct {
 	// RunInGroup queues fn on group, a *wamp.DeliveryGroup, and reports
 	// whether it did (false for anything else).
 	RunInGroup func(group any, fn func()) bool
+	// SignedInWithSerial reports whether the latest session of conn, a
+	// *wamp.Connection, signed in with the device's serial number alone;
+	// false for anything else.
+	SignedInWithSerial func(conn any) bool
 }
 
 var bound atomic.Pointer[Binding]
@@ -109,6 +117,16 @@ func JoinsOf(conn any) *Joins {
 	return nil
 }
 
+// SignedInWithSerial reports whether the latest session of conn, a
+// *wamp.Connection, signed in with the device's serial number alone, and not
+// with a credential of the app. It is false for any other value.
+func SignedInWithSerial(conn any) bool {
+	if b := bound.Load(); b != nil && b.SignedInWithSerial != nil {
+		return b.SignedInWithSerial(conn)
+	}
+	return false
+}
+
 // RunInGroup queues fn to run on group, a *wamp.DeliveryGroup, in turn with
 // the events the group delivers: after those queued already, before those
 // that arrive later, and never while one of the group's handlers runs. fn
@@ -119,4 +137,22 @@ func RunInGroup(group any, fn func()) bool {
 		return b.RunInGroup(group, fn)
 	}
 	return false
+}
+
+// answerLimitKey is the context key of the limit WithAnswerLimit sets.
+type answerLimitKey struct{}
+
+// WithAnswerLimit returns a ctx with which wamp.Connection.Call waits at most
+// limit for the answer to a call it sent. The wait for a session and the
+// pauses between attempts do not count, as they do for a deadline of ctx.
+// After it the call is cancelled at the router and fails with an error
+// wrapping context.DeadlineExceeded. It is not sent again: it may have run.
+func WithAnswerLimit(ctx context.Context, limit time.Duration) context.Context {
+	return context.WithValue(ctx, answerLimitKey{}, limit)
+}
+
+// AnswerLimit returns the limit WithAnswerLimit set, or 0 for none.
+func AnswerLimit(ctx context.Context) time.Duration {
+	limit, _ := ctx.Value(answerLimitKey{}).(time.Duration)
+	return limit
 }

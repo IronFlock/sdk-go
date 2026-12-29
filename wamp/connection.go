@@ -230,6 +230,11 @@ type Connection struct {
 	// table subscriptions catch up on the rows stored while the connection
 	// was down (see runSession).
 	joins wampx.Joins
+
+	// serialSignIn is whether the latest session signed in with the serial
+	// number alone (see wampx.SignedInWithSerial). The injected credential can
+	// be another one by now.
+	serialSignIn atomic.Bool
 }
 
 // stateLock is a mutex whose waiters give up when their context ends: a
@@ -263,8 +268,8 @@ func NewConnection() *Connection {
 	return &Connection{t: defaultTunables()}
 }
 
-// The ironflock package reaches a Connection's join counter and a
-// DeliveryGroup's queue through package wampx, which is internal.
+// The ironflock package reaches a Connection's join counter, how it signed in
+// and a DeliveryGroup's queue through package wampx, which is internal.
 func init() {
 	wampx.Bind(wampx.Binding{
 		Joins: func(conn any) *wampx.Joins {
@@ -276,6 +281,10 @@ func init() {
 		RunInGroup: func(group any, fn func()) bool {
 			g, ok := group.(*DeliveryGroup)
 			return ok && g != nil && g.queue.submit(fn)
+		},
+		SignedInWithSerial: func(conn any) bool {
+			c, ok := conn.(*Connection)
+			return ok && c != nil && c.serialSignIn.Load()
 		},
 	})
 }
@@ -683,7 +692,7 @@ func (c *Connection) Call(ctx context.Context, procedure string, args []any, kwa
 			progress = newProgressQueue(opts.OnProgress, c.log, procedure)
 			progcb = progress.add
 		}
-		res, err := s.call(ctx, procedure, callOptions(opts), wireArgs(args, kwargs), nxwamp.Dict(kwargs), progcb)
+		res, err := s.callWithin(ctx, wampx.AnswerLimit(ctx), procedure, callOptions(opts), wireArgs(args, kwargs), nxwamp.Dict(kwargs), progcb)
 		if progress != nil {
 			// nexus has handed over every progressive result that came
 			// before the final one: pass them all on. A failed call drops

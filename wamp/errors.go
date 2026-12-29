@@ -35,6 +35,16 @@ func (e *connectTimeoutError) Error() string {
 
 func (e *connectTimeoutError) Unwrap() error { return ErrNotConnected }
 
+// noAnswerError is the limit for the answer to a call expiring (see
+// wampx.WithAnswerLimit). It wraps context.DeadlineExceeded.
+type noAnswerError struct{ limit time.Duration }
+
+func (e *noAnswerError) Error() string {
+	return fmt.Sprintf("no answer within %s s. The call was sent, so it may still run", formatSeconds(e.limit))
+}
+
+func (e *noAnswerError) Unwrap() error { return context.DeadlineExceeded }
+
 // errAlreadyStarted is returned by a second Start.
 var errAlreadyStarted = errors.New("wamp: connection already started")
 

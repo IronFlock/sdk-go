@@ -1,6 +1,6 @@
 // Holds a conversation with one of the app's own AI agents, follows its
 // messages in the table ai-messages, and offers the agent a tool — a device
-// function — that records a case.
+// function — that records which conversation and which person called it.
 //
 //	go run . -user 1234 -agent case   # 1234: the account key of a project member
 package main
@@ -27,10 +27,17 @@ func main() {
 		log.Fatal(err)
 	}
 	err = ifl.Run(context.Background(), func(ctx context.Context) error {
-		// A tool of the agent.
+		// A tool of the agent. CallContextFrom names the conversation, the
+		// agent and the person when an AI agent called it; nil for any other
+		// caller (a board's action, another device).
 		_, err := ifl.RegisterDeviceFunction(ctx, "create_case", func(ctx context.Context, inv *ironflock.Invocation) (any, error) {
 			title, _ := inv.Kwargs["title"].(string)
 			row := ironflock.Row{"tsp": time.Now(), "title": title}
+			if cc := ironflock.CallContextFrom(ctx); cc != nil {
+				row["conversation_id"] = cc.ConversationID
+				row["reported_by"] = cc.AccountID
+				log.Printf("agent %q creates case %q in conversation %s", cc.Agent, title, cc.ConversationID)
+			}
 			if _, err := ifl.AppendToTable(ctx, "cases", row); err != nil {
 				return nil, err
 			}

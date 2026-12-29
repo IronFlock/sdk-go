@@ -2,11 +2,14 @@ package ironflock
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
 
 	"github.com/ironflock/sdk-go/internal/jsontext"
+	"github.com/ironflock/sdk-go/internal/wampx"
+	"github.com/ironflock/sdk-go/wamp"
 )
 
 // The procedures of AI conversations, which the platform serves on every
@@ -17,6 +20,12 @@ const (
 	aiSendProcedure   = "sys.ai.conversation.send"
 	aiCancelProcedure = "sys.ai.conversation.cancel"
 )
+
+// traceDetail is the INVOCATION detail in which the platform names the AI
+// conversation a device function is called for: {"conversation_id": ...,
+// "agent": ..., "account_id": ...}. The platform sets it on the tool calls of
+// its AI agents.
+const traceDetail = "x_ironflock_trace"
 
 // ConversationOptions are the optional parts of a conversation that
 // CreateConversation starts. Values are converted like any payload (see
@@ -105,8 +114,10 @@ type PromptReply struct {
 // when user is not positive, agent is blank, or opts cannot be converted;
 // an *OperationError when the call fails or the platform refuses it, whose
 // WampURI is e.g. URIAINotAMember, URIAIAgentNotFound, URIAIRateLimited or
-// URIAIUnavailable. When the procedure is not served at all, the message
-// says that the platform's AI service is not available.
+// URIAIUnavailable. wamp.URINotAuthorized means that the app has no credential
+// of its own: update the device agent to 0.20.14 or later and restart the app.
+// When the procedure is not served at all, the message says that the
+// platform's AI service is not available.
 func (f *IronFlock) CreateConversation(ctx context.Context, user int, agent string, opts *ConversationOptions) (string, error) {
 	if user <= 0 {
 		return "", invalidf("user must be a project member's account key, got %d", user)
@@ -161,7 +172,8 @@ func (f *IronFlock) CreateConversation(ctx context.Context, user int, agent stri
 // ErrInvalidArgument when conversationID or text is blank; an
 // *OperationError when the call fails or the platform refuses it, e.g. with
 // URIAIConversationNotFound for a conversation this app did not start
-// through the SDK, or URIAIRateLimited.
+// through the SDK, URIAIRateLimited, or wamp.URINotAuthorized (see
+// CreateConversation).
 func (f *IronFlock) SendPrompt(ctx context.Context, conversationID, text string, opts *PromptOptions) (*PromptReply, error) {
 	if err := requireText("conversationID", conversationID); err != nil {
 		return nil, err
@@ -192,7 +204,7 @@ func (f *IronFlock) SendPrompt(ctx context.Context, conversationID, text string,
 // It rides out a platform restart within the reconnect window. Errors:
 // ErrInvalidArgument when conversationID is blank; an *OperationError when
 // the call fails or the platform refuses it, e.g. with
-// URIAIConversationNotFound.
+// URIAIConversationNotFound or wamp.URINotAuthorized (see CreateConversation).
 func (f *IronFlock) CancelConversation(ctx context.Context, conversationID string) error {
 	if err := requireText("conversationID", conversationID); err != nil {
 		return err
@@ -201,15 +213,36 @@ func (f *IronFlock) CancelConversation(ctx context.Context, conversationID strin
 	return err
 }
 
-// aiCall calls an AI conversation procedure with its one object argument,
-// riding out a platform restart like the table operations, and returns the
-// answer's first argument.
+// aiCall calls a procedure of the platform's AI service with its one object
+// argument, riding out a platform restart like the table operations, and
+// returns the answer's first argument.
 func (f *IronFlock) aiCall(ctx context.Context, op, procedure string, payload map[string]any) (any, error) {
 	res, err := f.call(ctx, procedure, []any{payload}, nil, nil, f.reconnectWindow)
 	if err != nil {
+		// The router's own refusal has no arguments, one of the platform's
+		// services always says why.
+		var werr *wamp.Error
+		if errors.As(err, &werr) && werr.URI == wamp.URINotAuthorized && len(werr.Args) == 0 {
+			switch {
+			case procedure == aiTranscribeProcedure:
+				return nil, &OperationError{Op: op, Err: err, hint: noSpeechToText}
+			case signedInWithSerial(f.conn):
+				return nil, &OperationError{Op: op, Err: err, hint: noAppCredential(procedure)}
+			}
+		}
 		return nil, historyFailed(op, procedure, err, aiConversationHint)
 	}
 	return res.Value(), nil
+}
+
+// signedInWithSerial reports whether the latest session of conn signed in with
+// the device's serial number alone: a *wamp.Connection's (see package wampx),
+// or what a test fake says.
+func signedInWithSerial(conn wampConn) bool {
+	if c, ok := conn.(interface{ signedInWithSerial() bool }); ok {
+		return c.signedInWithSerial()
+	}
+	return wampx.SignedInWithSerial(conn)
 }
 
 // requireText fails with ErrInvalidArgument when value is blank.
@@ -263,4 +296,88 @@ func count(v any) int64 {
 		}
 	}
 	return 0
+}
+
+// CallContext names the AI conversation a call of a device function belongs
+// to (see CallContextFrom).
+type CallContext struct {
+	// ConversationID is the conversation the person or the app started, also
+	// when an agent it delegated to made the call. When it is a conversation
+	// with this app's own agent, it matches conversation_id in the app's
+	// ai-conversations and ai-messages tables. The IronFlock assistant and the
+	// chat tile of another app can call the function too, and their
+	// conversations are not in these tables. So do not require the row, and
+	// use AccountID to know the person.
+	ConversationID string
+	// Agent is the calling agent's name as the app's ai-template.yml has it
+	// (e.g. "case"); "" when the platform names none.
+	Agent string
+	// AccountID is the account key of the person of the conversation, the
+	// same value as the authid of the rows this person saves and as
+	// UserName.AccountID. In a conversation the app started with
+	// CreateConversation it is the user the app named. It is "" when the
+	// platform names none: check for that before you use it.
+	AccountID string
+}
+
+// callContextKey is the context key of the *CallContext of an invocation.
+type callContextKey struct{}
+
+// CallContextFrom returns the AI conversation the running call of a device
+// function belongs to: inside a handler registered with
+// RegisterDeviceFunction (or its aliases) that an AI agent called as a tool,
+// pass it the ctx the handler got.
+//
+// It returns nil for any other ctx, and inside a handler that no AI agent
+// called (a board's action, another device, a direct call). It never panics.
+// It needs a later IronFlock version than 1.7.57; on an older one it always
+// returns nil. A newer one says nothing when it is not certain, so nil does
+// not prove that no AI agent called. The handler's own arguments do not change.
+//
+// The platform sets the values, and no other caller can. The AI model writes
+// the function's arguments: read the person from AccountID, never from an
+// argument. The account says who it is. The app decides what they may do.
+//
+// Calls that run at the same time each see their own. Goroutines the handler
+// starts with that ctx (or one derived from it) see the same context; each
+// call returns a new value.
+func CallContextFrom(ctx context.Context) *CallContext {
+	if ctx == nil {
+		return nil
+	}
+	c, _ := ctx.Value(callContextKey{}).(*CallContext)
+	if c == nil {
+		return nil
+	}
+	cc := *c
+	return &cc
+}
+
+// withCallContext returns ctx carrying the call context of inv, taken from
+// its detail x_ironflock_trace — or no call context, also when ctx carried
+// one already.
+func withCallContext(ctx context.Context, inv *Invocation) context.Context {
+	var c *CallContext
+	if inv != nil {
+		c = callContextOf(inv.Details[traceDetail])
+	}
+	return context.WithValue(ctx, callContextKey{}, c)
+}
+
+// callContextOf reads a trace detail: nil unless it is an object with a
+// non-empty conversation_id string. An agent or an account that is missing or
+// no string is "", and other keys are ignored. The account is never made from
+// another type: it decides what a person may see.
+func callContextOf(trace any) *CallContext {
+	m, ok := trace.(map[string]any)
+	if !ok {
+		return nil
+	}
+	id, _ := m["conversation_id"].(string)
+	if id == "" {
+		return nil
+	}
+	agent, _ := m["agent"].(string)
+	account, _ := m["account_id"].(string)
+	return &CallContext{ConversationID: id, Agent: agent, AccountID: account}
 }

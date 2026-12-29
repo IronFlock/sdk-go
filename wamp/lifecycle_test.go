@@ -15,6 +15,8 @@ import (
 	"time"
 
 	nxwamp "github.com/ironflock/nexus/v3/wamp"
+
+	"github.com/ironflock/sdk-go/internal/wampx"
 )
 
 func TestJoinWampCRAOverMsgpack(t *testing.T) {
@@ -593,6 +595,9 @@ func TestCredentialsResolvedPerAttempt(t *testing.T) {
 	if got[0] != "stale-id" || got[len(got)-1] != "rotated-id" {
 		t.Fatalf("authids = %v, want stale-id first and rotated-id last", got)
 	}
+	if wampx.SignedInWithSerial(c) {
+		t.Error("signed in with the app's credential, but SignedInWithSerial is true")
+	}
 }
 
 func TestLegacySerialCredentialFallback(t *testing.T) {
@@ -601,9 +606,15 @@ func TestLegacySerialCredentialFallback(t *testing.T) {
 	t.Setenv("APP_AUTH_SECRET", "")
 	tr := newTestRouter(t, true)
 	tr.keys.set(testSerial, testSerial)
-	startTestConn(t, tr, func(cfg *Config, _ *Connection) { cfg.AuthID, cfg.AuthSecret = "", "" })
+	c, _ := startTestConn(t, tr, func(cfg *Config, _ *Connection) { cfg.AuthID, cfg.AuthSecret = "", "" })
 	if got := tr.auth.attempts(); got[len(got)-1] != testSerial {
 		t.Fatalf("authids = %v, want the serial number", got)
+	}
+	// What the agent injects later does not change how the session signed in.
+	t.Setenv("APP_AUTH_ID", "app-26-dev-e1@sn")
+	t.Setenv("APP_AUTH_SECRET", "secret")
+	if !wampx.SignedInWithSerial(c) {
+		t.Error("signed in with the serial number, but SignedInWithSerial is false")
 	}
 }
 

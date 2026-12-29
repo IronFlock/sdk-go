@@ -574,6 +574,10 @@ that cannot be converted (a channel, a function) is answered with `wamp.error.ru
 the router discloses the caller, `inv.Details["caller_authid"]` is the calling device's serial number, whichever
 credential it used.
 
+> **Called by an AI agent?** Inside the handler, [`ironflock.CallContextFrom(ctx)`](#callcontextfromctx-callcontext)
+> tells which conversation, which agent and which person the call comes from. The handler's own arguments do not
+> change.
+
 `RegisterOptions` sets `Match` (`"prefix"` or `"wildcard"`), `Invoke` (the router accepts only single
 registrations: leave it empty), `ForceReregister` (default true: the registration takes the procedure over from
 a previous session of the app, after a crash, say) and `Extra`, further WAMP REGISTER options sent as they are.
@@ -957,6 +961,11 @@ answered with `SendPrompt`.
 **Limits per app and stage:** 10 conversation starts a minute, 30 prompts a minute and 5 conversations with a turn
 running at once. Beyond them the platform refuses with `ironflock.ai.rate_limited`.
 
+**The app needs a credential of its own.** The device agent gives it one from version 0.20.14. IronFlock
+versions after 1.7.57 refuse `CreateConversation`, `SendPrompt` and `CancelConversation` to an app that signed
+in without one, with `wamp.error.not_authorized`. Then update the device agent and restart the app: the SDK
+reads the credential only when it connects.
+
 ```go
 id, err := ifl.CreateConversation(ctx, 1234, "case", &ironflock.ConversationOptions{ // 1234: a project member's account key
 	Scope: map[string]any{"case_id": "C-1042"},
@@ -983,9 +992,10 @@ Errors: `ErrInvalidArgument` when `user` is not positive, `agent` is blank, or a
 converted; an `*OperationError` when the call fails (e.g. no connection within the reconnect window) or the
 platform refuses it. A refusal carries the platform's WAMP error, which `ironflock.WampURI(err)` reads:
 `ironflock.ai.not_a_member` (`URIAINotAMember`: `user` is not a project member), `ironflock.ai.agent_not_found`
-(`URIAIAgentNotFound`: the agent is not one of the app's), `ironflock.ai.rate_limited` (`URIAIRateLimited`) or
-`ironflock.ai.unavailable` (`URIAIUnavailable`). When the procedure is not served at all, the message says that
-the platform's AI service is not available.
+(`URIAIAgentNotFound`: the agent is not one of the app's), `ironflock.ai.rate_limited` (`URIAIRateLimited`),
+`ironflock.ai.unavailable` (`URIAIUnavailable`) or `wamp.error.not_authorized` (`wamp.URINotAuthorized`: the app
+has no credential of its own, see above). When the procedure is not served at all, the message says that the
+platform's AI service is not available.
 
 ### `SendPrompt(ctx, conversationID, text string, opts *PromptOptions) (*PromptReply, error)`
 
@@ -1010,8 +1020,9 @@ The SDK sets no time limit. When `ctx` ends, `SendPrompt` returns, but the agent
 
 Errors: `ErrInvalidArgument` when `conversationID` or `text` is blank; an `*OperationError` when the call fails or
 the platform refuses it, with its WAMP error: e.g. `ironflock.ai.conversation_not_found`
-(`URIAIConversationNotFound`) for a conversation this app did not start through the SDK, or
-`ironflock.ai.rate_limited`.
+(`URIAIConversationNotFound`) for a conversation this app did not start through the SDK,
+`ironflock.ai.rate_limited`, or `wamp.error.not_authorized` for an app without a credential of its own (see
+`CreateConversation`).
 
 ### `CancelConversation(ctx, conversationID string) error`
 
@@ -1020,11 +1031,165 @@ conversation in a board's chat widget is refused. It calls `sys.ai.conversation.
 readable in the tables and takes further prompts.
 
 Errors: `ErrInvalidArgument` when `conversationID` is blank; an `*OperationError` when the call fails or the
-platform refuses it, with its WAMP error, e.g. `ironflock.ai.conversation_not_found`.
+platform refuses it, with its WAMP error, e.g. `ironflock.ai.conversation_not_found`, or
+`wamp.error.not_authorized` for an app without a credential of its own (see `CreateConversation`).
 
 `CreateConversation`, `SendPrompt` and `CancelConversation` ride out a platform restart within the reconnect
-window, as the table operations do (see [Connection reliability](#connection-reliability)). A complete program is
-in [examples/ai_conversation](examples/ai_conversation).
+window, as the table operations do (see [Connection reliability](#connection-reliability)).
+
+### `CallContextFrom(ctx) *CallContext`
+
+Tells a handler registered with [`RegisterDeviceFunction`](#registerdevicefunctionctx-topic-handler-opts-registeroptions-registration-error)
+which AI conversation called it. When an AI agent calls the function as a tool, `ironflock.CallContextFrom(ctx)`,
+with the `ctx` the handler got, returns a `*CallContext`:
+
+| Field | Type | Value |
+|---|---|---|
+| `ConversationID` | `string` | The conversation the person or the app started, also when an agent it delegated to made the call. In a conversation with this app's own agent it matches `conversation_id` in the app's `ai-conversations` and `ai-messages` |
+| `Agent` | `string` | The name of the calling agent as the app's `ai-template.yml` has it, e.g. `"case"` |
+| `AccountID` | `string` | The account key of the person of the conversation. It is the same value as the `authid` on the rows this person saves, and as `UserName.AccountID` of [`GetUserNames`](#getusernamesctx-accountids-string-username-error). In a conversation the app started with `CreateConversation`, it is the `user` the app named, as a string |
+
+```go
+_, err := ifl.RegisterDeviceFunction(ctx, "create_case", func(ctx context.Context, inv *ironflock.Invocation) (any, error) {
+	title, _ := inv.Kwargs["title"].(string)
+	row := ironflock.Row{"tsp": time.Now(), "title": title}
+	if cc := ironflock.CallContextFrom(ctx); cc != nil {
+		row["conversation_id"] = cc.ConversationID
+		row["reported_by"] = cc.AccountID
+	}
+	if _, err := ifl.AppendToTable(ctx, "cases", row); err != nil {
+		return nil, err
+	}
+	return map[string]any{"created": title}, nil
+})
+```
+
+It returns `nil` for any other `ctx`, and inside a handler that no AI agent called (a board's action, another
+device, a direct call). It never panics. The handler's own arguments do not change.
+
+**It needs a later IronFlock version than 1.7.57.** An older one does not say who called, and a newer one
+says nothing when it is not certain. `CallContextFrom` returns `nil` then. So your handler has to work without it,
+and `nil` does not prove that no AI agent called.
+
+The platform sets the three values, and no other caller can. The AI model writes the function's arguments, so read
+the person from `AccountID` and never from an argument. The account says who it is. Your app decides what they may
+do.
+
+The conversation is not always in the app's own tables. The IronFlock assistant and the chat tile of another app
+can call the function too, and then `ConversationID` is no row in this app's `ai-conversations`. Do not require
+the row, and use `AccountID` to know the person.
+
+`Agent` or `AccountID` is `""` when the platform does not name it. Check for that before you use `AccountID`.
+Without a conversation there is no context at all.
+
+Calls that run at the same time each see their own. The value travels with the `ctx`: goroutines the handler
+starts with it, or with a context derived from it, see it too. Each call returns a new value. A complete program
+is in [examples/ai_conversation](examples/ai_conversation).
+
+## Speech to Text
+
+### `TranscribeFile(ctx, path string, opts *TranscribeOptions) (*Transcription, error)`
+
+Turns the speech in an audio file into text. The file is one in the app's own
+[file storage](#managed-file-storage), named by its key. The platform reads it there, so the app does not send it.
+The call goes to `sys.ai.transcribe` on the app's realm.
+
+```go
+if _, err := ifl.Files().Put(ctx, "recordings/shift.m4a", audio); err != nil {
+	return err
+}
+result, err := ifl.TranscribeFile(ctx, "recordings/shift.m4a", &ironflock.TranscribeOptions{Speakers: true})
+if err != nil {
+	return err
+}
+fmt.Println(result.Text)
+for _, s := range result.Segments {
+	speaker := 0
+	if s.Speaker != nil { // nil when the platform names no speaker
+		speaker = *s.Speaker
+	}
+	fmt.Println(s.Start, s.End, speaker, s.Text)
+}
+```
+
+**It needs a later IronFlock version than 1.7.57, and a device agent of version 0.20.14 or later, which gives
+the app its own credential.** Without them the platform refuses the call.
+
+**On an appliance** it works when the appliance is connected to the IronFlock cloud. The recording goes over
+that connection to the cloud and on to the speech service. The cloud keeps it only until it is transcribed.
+Without the connection the call fails with `ironflock.ai.unavailable` and the sentence "Speech to text needs
+this appliance's connection to the IronFlock cloud. The connection is off or interrupted."
+
+**Every transcription is paid.** It costs 0.33 AI credits for each started minute of the recording, rounded up
+to whole credits once per file. The owner of the project pays. A call the platform refuses costs nothing.
+
+**It can take minutes, and must not be repeated blindly.** The SDK waits up to 300 seconds for the answer. It
+never sends a call again that may have run. After a timeout or a lost connection the platform may still finish
+the transcription, and the owner pays for it. If the app calls again, the owner pays again. So do not call
+`TranscribeFile` in a retry loop, and store the text once you have it.
+
+A call that reached no handler, because the platform restarts, is repeated within the reconnect window, as for
+the table operations (see [Connection reliability](#connection-reliability)). `ctx` can end the wait earlier.
+
+`path` is the key of the file, as in the file calls. `opts` may be nil:
+
+| Option | Type | Description |
+|--------|------|-------------|
+| `Namespace` | `string` | The namespace of the file, as in the file calls. `""` is `"default"` |
+| `Language` | `string` | The language that is spoken, as a code such as `"en"`, `"de"` or `"de-CH"`. With `""` the language is detected |
+| `Speakers` | `bool` | Tell the speakers apart |
+
+**Limits**
+
+- A file has at most 60 MiB and 60 minutes. An hour of MP3 at 128 kbit/s fits. An uncompressed WAV file (16 kHz,
+  16 bit, mono) reaches 60 MiB after about 32 minutes.
+- An app can make 10 calls a minute and have 3 running at the same time, counted per project and stage.
+- An app can have at most 600 minutes of recordings transcribed in any 60 minutes, counted per project and stage
+  too. A call that fails after the whole file was sent counts as 60 minutes: when it takes too long, the
+  connection breaks, or the speech service fails. A recording that gives too much text counts by the size of
+  its file, at least 60 minutes.
+- All apps in the projects of one owner together can have 4 calls running at the same time.
+- An appliance can have at most 3 files transcribed at the same time, 20 calls a minute and 1,200 minutes of
+  recordings in any 60 minutes, for all its apps together.
+- A call beyond one of these four limits is refused with `ironflock.ai.rate_limited`.
+- **Formats:** MP3, MP2, M4A, MP4, AAC (ADTS), WAV, FLAC, Ogg (Opus, Vorbis) and WebM. The platform looks at the
+  content of the file, not at its name. Raw PCM without a header does not work.
+- **Languages found without `Language`:** `bg`, `ca`, `cs`, `da`, `de`, `de-CH`, `el`, `en`, `es`, `et`, `fi`,
+  `fr`, `hi`, `hu`, `id`, `it`, `ja`, `ko`, `lt`, `lv`, `ms`, `nl`, `nl-BE`, `no`, `pl`, `pt`, `ro`, `ru`, `sk`,
+  `sv`, `th`, `tr`, `uk`, `vi` and `zh`.
+
+The `*Transcription`:
+
+| Field | Type | Value |
+|-------|------|-------|
+| `Text` | `string` | The whole text. Empty when nobody speaks |
+| `Language` | `string` | The language of the text. `""` when the platform found none, as in a recording without speech |
+| `Duration` | `float64` | The length of the recording in seconds |
+| `Segments` | `[]TranscriptionSegment` | The stretches of speech between pauses, in order, each with `Start` and `End` (seconds from the beginning), `Speaker` and `Text` |
+| `Raw` | `map[string]any` | The answer as the platform sent it |
+
+`Speaker` is a `*int`, and nil unless `Speakers` is set. It is a whole number from 0. The same number is the
+same person within this file only, and there is no name.
+
+Errors: `ErrInvalidArgument` when `path` is blank; an `*OperationError` when the call fails or the platform
+refuses it. Without an answer in time it wraps `context.DeadlineExceeded`. `ironflock.WampURI(err)` of a refusal
+is one of these, and its first argument is a sentence that says what is wrong:
+
+| Error | Constant | Meaning |
+|-------|----------|---------|
+| `wamp.error.invalid_argument` | – | An argument is wrong, e.g. a language the platform does not know |
+| `wamp.error.not_authorized` | `wamp.URINotAuthorized` | One of three things. The app may not read this file. Or the IronFlock version has no speech to text yet. Or the app's container has no credential of its own (`APP_AUTH_ID`), because the device agent is older than 0.20.14. The platform gives the same error for the last two, so the message names both |
+| `ironflock.ai.file_not_found` | `URIAIFileNotFound` | There is no such file |
+| `ironflock.ai.not_audio` | `URIAINotAudio` | The file is no audio file, or one the platform cannot read |
+| `ironflock.ai.file_too_large` | `URIAIFileTooLarge` | The file has more than 60 MiB |
+| `ironflock.ai.audio_too_long` | `URIAIAudioTooLong` | The recording is longer than 60 minutes |
+| `ironflock.ai.rate_limited` | `URIAIRateLimited` | Too many calls or minutes (see the limits above), or the speech service is busy. Try again later |
+| `ironflock.ai.no_credits` | `URIAINoCredits` | The project has no AI credits left |
+| `ironflock.ai.unavailable` | `URIAIUnavailable` | The speech service is not available right now. On an appliance also: its connection to the IronFlock cloud is off or interrupted, or the recording could not be read from the appliance |
+| `wamp.error.no_such_procedure` | `wamp.URINoSuchProcedure` | The platform's AI service or the app's data backend is not running, or does not know this call yet. Nothing was transcribed. The SDK tries again within the reconnect window, so this error comes only after it (60 s by default) |
+| `wamp.error.canceled` | `wamp.URICanceled` | The platform's AI service went away while it worked on the file. As after a timeout, the text may or may not have been made and paid for. Do not repeat the call blindly |
+
+A complete program is in [examples/transcribe_file](examples/transcribe_file).
 
 ## Managed File Storage
 
@@ -1138,6 +1303,7 @@ connection. A refused action fails with `wamp.error.not_authorized` (`ironflock.
 | `sys.appaccess.list`, `sys.appaccess.resolve` | call | `ListConsumableApps`, `ConnectToApp`, `ConnectToAllApps` |
 | `sys.users.names` | call | `GetUserNames` |
 | `sys.ai.conversation.create`, `sys.ai.conversation.send`, `sys.ai.conversation.cancel` | call | `CreateConversation`, `SendPrompt`, `CancelConversation` |
+| `sys.ai.transcribe` | call | `TranscribeFile` |
 
 **Identity-checked names.** Names that start with a digit — the table write topics and the device-function
 URIs — also pass the platform's identity check, which binds them to your realm's swarm key. A registration is
@@ -1147,8 +1313,8 @@ four segments. Publish and call need only your realm's swarm key: a row publishe
 app key is accepted, but reaches no data backend and is lost. Apps cannot subscribe to these names. Let the SDK
 build these URIs (`RegisterDeviceFunction`, `CallDeviceFunction`), and write rows with the table methods.
 
-**Reserved names.** The router refuses `sys.` apart from the cross-app, names and AI conversation procedures above, and
-`wamp.` apart from `wamp.session.get` (the JavaScript SDK's heartbeat). The other names in the table belong to the platform:
+**Reserved names.** The router refuses `sys.` apart from the cross-app, names, AI conversation and speech to text
+procedures above, and `wamp.` apart from `wamp.session.get` (the JavaScript SDK's heartbeat). The other names in the table belong to the platform:
 do not start your own names with a digit, `bulk.`, `transformed.`, `databackend.errors.`, `files.`, `append.`,
 `appendBulk.`, `history.`, `secret.` or `transform.`. Every other first segment is your app's own topic space. Nobody
 subscribes to raw table topics — the data backend also takes rows published there (boards' forms write there,
@@ -1176,7 +1342,7 @@ intervals, then reconnects. This covers subscribe-only apps and cross-app connec
 
 Table operations (`PublishToTable`, `AppendToTable`, the bulk variants, `ReportError`, the history, series and
 secret reads, `RefreshTransform`, a consumed app's history and series reads, and the catch-up read of a table
-subscription) and the AI conversation calls (`CreateConversation`, `SendPrompt`, `CancelConversation`) ride out a
+subscription) and the AI calls (`CreateConversation`, `SendPrompt`, `CancelConversation`, `TranscribeFile`) ride out a
 platform restart: they wait up to the reconnect window (default 60 s, `WithReconnectWindow`) for the
 connection to come back, and retry while the data backend has not registered its procedures again yet (after
 0.5 s, doubling up to 5 s) — so a write or read of a table the data template does not declare (or a misspelled
@@ -1272,7 +1438,12 @@ it takes the more robust variant; Go-specific choices:
 - `RefreshTransform` returns a struct whose `Rows` is 0 when nothing was published; the Python and JavaScript
   results omit `rows` then.
 - `SendPrompt` returns a `*PromptReply` with typed fields and the answer as sent in `Raw`; Python returns the
-  dict. Go names the AI refusals as constants (`URIAI…`).
+  dict. The call context of a device function is `CallContextFrom(ctx)`, read from the handler's `ctx`, where
+  Python reads `call_context()` from a context variable. Go names the AI refusals as constants (`URIAI…`).
+- `TranscribeFile` returns a `*Transcription` with typed fields and the answer as sent in `Raw`; Python returns the
+  dict.
+- An agent, an account or a language the platform does not name is `""` (`CallContext.Agent`,
+  `CallContext.AccountID`, `Transcription.Language`); the other SDKs give null or `None`.
 - Filter groups (`Or`/`And`) are supported (as JavaScript), and the cross-app secret-column guard also looks
   inside them.
 - Liveness uses WebSocket pings (as Python); the JavaScript SDK uses a WAMP heartbeat because browsers have no

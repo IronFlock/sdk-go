@@ -1,19 +1,31 @@
 package ironflock
 
 import (
+	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ironflock/sdk-go/wamp"
 )
 
-// AI conversations of an app: CreateConversation, SendPrompt and
-// CancelConversation. The three calls go to sys.ai.conversation.* on the
-// app's own realm with one object argument, ride out a platform restart like
-// the table operations, and return the platform's WAMP refusals.
+// AI conversations of an app: CreateConversation, SendPrompt,
+// CancelConversation and CallContextFrom. The three calls go to
+// sys.ai.conversation.* on the app's own realm with one object argument,
+// ride out a platform restart like the table operations, and return the
+// platform's WAMP refusals. The call context is read from the INVOCATION
+// detail x_ironflock_trace, which the platform sets on the tool calls of its
+// AI agents (wamp's TestInvocationDetailsReachTheHandler checks that the
+// detail arrives over the wire).
+
+var (
+	testTrace  = map[string]any{"conversation_id": "conv-1", "agent": "case", "account_id": "17"}
+	otherTrace = map[string]any{"conversation_id": "conv-2", "agent": "planner", "account_id": "18"}
+)
 
 func TestCreateConversation(t *testing.T) {
 	f := flock(t, WithReconnectWindow(7*time.Second))
@@ -258,6 +270,56 @@ func TestSendPromptRefusals(t *testing.T) {
 	}
 }
 
+// The router refuses the calls without a word to an app that signed in with the
+// serial number alone: the message says what to do. It says nothing about the
+// credential to an app that has one, and a refusal with a reason keeps it.
+func TestConversationCallsOfAnAppThatMayNotCall(t *testing.T) {
+	for _, c := range []struct {
+		op, procedure string
+		call          func(f *testFlock) error
+	}{
+		{"createConversation()", "sys.ai.conversation.create", func(f *testFlock) error {
+			_, err := f.CreateConversation(bg, 1234, "case", nil)
+			return err
+		}},
+		{"sendPrompt()", "sys.ai.conversation.send", func(f *testFlock) error {
+			_, err := f.SendPrompt(bg, "conv-1", "hi", nil)
+			return err
+		}},
+		{"cancelConversation()", "sys.ai.conversation.cancel", func(f *testFlock) error {
+			return f.CancelConversation(bg, "conv-1")
+		}},
+	} {
+		for _, r := range []struct {
+			serial  bool
+			refusal *wamp.Error
+			want    string
+		}{
+			{true, wampErr(wamp.URINotAuthorized), " failed: the platform refuses the procedure '" + c.procedure +
+				"' to this app, because its container signed in without a credential of its own (APP_AUTH_ID). " +
+				"The device agent gives an app one from version 0.20.14: update the agent if it is older, " +
+				"then restart the app."},
+			{false, wampErr(wamp.URINotAuthorized), " failed with WAMP error 'wamp.error.not_authorized'"},
+			{true, wampErr(wamp.URINotAuthorized, "callable only by the app's own containers"),
+				` failed with WAMP error 'wamp.error.not_authorized' — ["callable only by the app's own containers"]`},
+			{true, wampErr(wamp.URIAuthorizationFailed, "authorization temporarily unavailable"),
+				` failed with WAMP error 'wamp.error.authorization_failed' — ["authorization temporarily unavailable"]`},
+		} {
+			f := flock(t)
+			f.own.serialSignIn = r.serial
+			fail(f.own, r.refusal)
+			err := c.call(f)
+			var oerr *OperationError
+			if !errors.As(err, &oerr) || err.Error() != c.op+r.want || WampURI(err) != r.refusal.URI {
+				t.Errorf("error %v\nwant %s%s", err, c.op, r.want)
+			}
+			if n := len(f.own.allCalls()); n != 1 {
+				t.Errorf("%s: %d calls, want 1", c.op, n)
+			}
+		}
+	}
+}
+
 func TestSendPromptValidation(t *testing.T) {
 	f := flock(t)
 	answer(f.own, map[string]any{"queued": true})
@@ -300,11 +362,301 @@ func TestCancelConversation(t *testing.T) {
 	}
 }
 
-// Only the owning app starts and drives its conversations.
+// Only the owning app starts and drives its conversations, and has its own
+// files transcribed.
 func TestConsumedAppHasNoConversations(t *testing.T) {
-	for _, name := range []string{"CreateConversation", "SendPrompt", "CancelConversation"} {
+	for _, name := range []string{"CreateConversation", "SendPrompt", "CancelConversation", "TranscribeFile"} {
 		if _, found := reflect.TypeOf(&ConsumedApp{}).MethodByName(name); found {
 			t.Errorf("ConsumedApp must not offer %s", name)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// CallContextFrom
+// ---------------------------------------------------------------------------
+
+// registeredHandler registers handler with RegisterDeviceFunction and
+// returns the handler the connection invokes.
+func registeredHandler(t *testing.T, f *testFlock, handler InvocationHandler) wamp.InvocationHandler {
+	t.Helper()
+	if _, err := f.RegisterDeviceFunction(bg, "create_case", handler); err != nil {
+		t.Fatal(err)
+	}
+	regs := f.own.allRegs()
+	return regs[len(regs)-1].Handler
+}
+
+// contextProbe registers a device function that reports the call context
+// it sees, and returns a function that invokes it with ctx and inv as the
+// connection does and returns that context.
+func contextProbe(t *testing.T, f *testFlock) func(ctx context.Context, inv *Invocation) *CallContext {
+	t.Helper()
+	seen := make(chan *CallContext, 1)
+	invoke := registeredHandler(t, f, func(ctx context.Context, _ *Invocation) (any, error) {
+		seen <- CallContextFrom(ctx)
+		return "ok", nil
+	})
+	return func(ctx context.Context, inv *Invocation) *CallContext {
+		t.Helper()
+		if value, err := invoke(ctx, inv); err != nil || value != "ok" {
+			t.Fatalf("invoke: %#v, %v", value, err)
+		}
+		return recv(t, seen, "the call context")
+	}
+}
+
+func TestOutsideAnyHandlerThereIsNoCallContext(t *testing.T) {
+	if c := CallContextFrom(bg); c != nil {
+		t.Errorf("context %#v", c)
+	}
+	//nolint:staticcheck // SA1012: a nil ctx is answered with nil, not a panic
+	if c := CallContextFrom(nil); c != nil {
+		t.Errorf("context of nil %#v", c)
+	}
+}
+
+func TestAHandlerInvokedWithTheTraceGetsTheCallContext(t *testing.T) {
+	f := flock(t)
+	type seen struct {
+		title       any
+		direct      *CallContext
+		derived     *CallContext
+		inGoroutine *CallContext
+	}
+	got := make(chan seen, 1)
+	invoke := registeredHandler(t, f, func(ctx context.Context, inv *Invocation) (any, error) {
+		derived, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		inGoroutine := make(chan *CallContext, 1)
+		go func() { inGoroutine <- CallContextFrom(derived) }()
+		got <- seen{inv.Args[0], CallContextFrom(ctx), CallContextFrom(derived), <-inGoroutine}
+		return "ok", nil
+	})
+
+	inv := &Invocation{Procedure: "10.12.20.DEV.create_case", Args: []any{"Pump leaks"},
+		Kwargs: map[string]any{"priority": "high"}, Details: map[string]any{"x_ironflock_trace": testTrace, "caller_authrole": "app"}}
+	value, err := invoke(bg, inv)
+	if err != nil || value != "ok" {
+		t.Fatalf("invoke: %v, %v", value, err)
+	}
+	s := recv(t, got, "what the handler saw")
+	want := &CallContext{ConversationID: "conv-1", Agent: "case", AccountID: "17"}
+	if s.title != "Pump leaks" || !reflect.DeepEqual(s.direct, want) || !reflect.DeepEqual(s.derived, want) ||
+		!reflect.DeepEqual(s.inGoroutine, want) {
+		t.Errorf("seen %#v, want %#v everywhere", s, want)
+	}
+	// The handler's arguments do not change.
+	if !reflect.DeepEqual(inv.Args, []any{"Pump leaks"}) || !reflect.DeepEqual(inv.Kwargs, map[string]any{"priority": "high"}) {
+		t.Errorf("invocation %#v", inv)
+	}
+	if c := CallContextFrom(bg); c != nil {
+		t.Errorf("the context leaked past the call: %#v", c)
+	}
+}
+
+func TestAHandlerInvokedWithoutTheTraceHasNoCallContext(t *testing.T) {
+	probe := contextProbe(t, flock(t))
+	for _, details := range []map[string]any{nil, {}, {"caller_authrole": "app"}} {
+		if c := probe(bg, &Invocation{Details: details}); c != nil {
+			t.Errorf("details %#v: %#v", details, c)
+		}
+	}
+}
+
+// The ctx the connection hands the handler is never one with a call context,
+// but if it were, an invocation without the trace still has none: the call
+// context is the invocation's own.
+func TestAnAmbientCallContextDoesNotLeakIntoACallWithoutTheTrace(t *testing.T) {
+	probe := contextProbe(t, flock(t))
+	ambient := withCallContext(bg, &Invocation{Details: map[string]any{"x_ironflock_trace": testTrace}})
+	if CallContextFrom(ambient) == nil {
+		t.Fatal("no ambient context")
+	}
+	if c := probe(ambient, &Invocation{}); c != nil {
+		t.Errorf("without the trace: %#v", c)
+	}
+	other := map[string]any{"x_ironflock_trace": otherTrace}
+	if c, want := probe(ambient, &Invocation{Details: other}), (&CallContext{ConversationID: "conv-2", Agent: "planner", AccountID: "18"}); !reflect.DeepEqual(c, want) {
+		t.Errorf("with another trace: %#v, want %#v", c, want)
+	}
+}
+
+func TestCallsWithAndWithoutTheTraceDoNotMix(t *testing.T) {
+	f := flock(t)
+	started, release := make(chan struct{}, 3), make(chan struct{})
+	type outcome struct {
+		name string
+		c    *CallContext
+	}
+	results := make(chan outcome, 3)
+	invoke := registeredHandler(t, f, func(ctx context.Context, inv *Invocation) (any, error) {
+		started <- struct{}{}
+		<-release
+		results <- outcome{inv.Args[0].(string), CallContextFrom(ctx)}
+		return nil, nil
+	})
+	invocations := map[string]map[string]any{
+		"traced": {"x_ironflock_trace": testTrace},
+		"plain":  nil,
+		"other":  {"x_ironflock_trace": otherTrace},
+	}
+	for name, details := range invocations {
+		go func() { _, _ = invoke(bg, &Invocation{Args: []any{name}, Details: details}) }()
+	}
+	// Each handler reads its context only once all three run.
+	for range invocations {
+		recv(t, started, "a running handler")
+	}
+	close(release)
+	want := map[string]*CallContext{
+		"traced": {ConversationID: "conv-1", Agent: "case", AccountID: "17"},
+		"plain":  nil,
+		"other":  {ConversationID: "conv-2", Agent: "planner", AccountID: "18"},
+	}
+	for range invocations {
+		r := recv(t, results, "a result")
+		if !reflect.DeepEqual(r.c, want[r.name]) {
+			t.Errorf("%s: %#v, want %#v", r.name, r.c, want[r.name])
+		}
+	}
+}
+
+// A connection started with the ctx of a call does not keep that call: the
+// handlers it runs, also after a reconnect, get a ctx without a call context.
+// The handler is registered on the connection itself, where nothing sets one.
+// The connection does not hold on to the ctx either: once Start has returned,
+// nothing reads a value of it, not even the dial of a reconnect.
+func TestAConnectionStartedInACallHasNoCallContext(t *testing.T) {
+	tr := newTestRouter(t, true)
+	f := realFlock(t, tr)
+	inCall := withCallContext(timeout(t, 10*time.Second), &Invocation{Details: map[string]any{"x_ironflock_trace": testTrace}})
+	startCtx := &watchedCtx{Context: inCall}
+	if err := f.Start(startCtx); err != nil {
+		t.Fatal(err)
+	}
+	startCtx.reads.Store(0)
+	seen := make(chan *CallContext, 1)
+	if _, err := f.Connection().Register(inCall, "com.myapp.probe", func(ctx context.Context, _ *Invocation) (any, error) {
+		seen <- CallContextFrom(ctx)
+		return "ok", nil
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	caller := tr.local(t)
+	probe := func(when string) {
+		t.Helper()
+		// The procedure is missing until the connection has registered it again.
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			_, err := caller.Call(bg, "com.myapp.probe", nil, nil, nil, nil)
+			if err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: %v", when, err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if c := recv(t, seen, "the call context"); c != nil {
+			t.Errorf("%s: %#v", when, c)
+		}
+	}
+	probe("on the first connection")
+	tr.ln.drop(false)
+	probe("after a reconnect")
+	if n := startCtx.reads.Load(); n != 0 {
+		t.Errorf("the connection read %d values of the ctx of Start after it had returned", n)
+	}
+}
+
+// watchedCtx counts the values read of it, also through a ctx derived from
+// it.
+type watchedCtx struct {
+	context.Context
+	reads atomic.Int32
+}
+
+func (c *watchedCtx) Value(key any) any {
+	c.reads.Add(1)
+	return c.Context.Value(key)
+}
+
+// What the platform might send and what CallContextFrom makes of it. The four
+// SDKs have the same cases in the same order. A malformed value never fails
+// the call: the handler still runs.
+func TestWhatThePlatformSendsAndWhatTheHandlerReads(t *testing.T) {
+	// with returns testTrace with key set to value.
+	with := func(key string, value any) map[string]any {
+		trace := maps.Clone(testTrace)
+		trace[key] = value
+		return trace
+	}
+	conv := func(agent, account string) *CallContext {
+		return &CallContext{ConversationID: "conv-1", Agent: agent, AccountID: account}
+	}
+	probe := contextProbe(t, flock(t))
+	for _, c := range []struct {
+		name  string
+		trace any
+		want  *CallContext
+	}{
+		{"all three", testTrace, conv("case", "17")},
+		{"no agent", map[string]any{"conversation_id": "conv-1", "account_id": "17"}, conv("", "17")},
+		{"agent is empty", with("agent", ""), conv("", "17")},
+		{"agent is a number", with("agent", int64(5)), conv("", "17")},
+		{"no account", map[string]any{"conversation_id": "conv-1", "agent": "case"}, conv("case", "")},
+		{"account is null", with("account_id", nil), conv("case", "")},
+		{"account is empty", with("account_id", ""), conv("case", "")},
+		{"account is a number", with("account_id", int64(17)), conv("case", "")},
+		{"account is a boolean", with("account_id", true), conv("case", "")},
+		{"account is a list", with("account_id", []any{"17"}), conv("case", "")},
+		{"only a conversation", map[string]any{"conversation_id": "conv-1"}, conv("", "")},
+		{"further keys", map[string]any{"conversation_id": "conv-1", "agent": "case", "account_id": "17",
+			"role": "admin", "more": map[string]any{"account_id": "1"}}, conv("case", "17")},
+		{"a text", "conv-1", nil},
+		{"a number", int64(7), nil},
+		{"a boolean", true, nil},
+		{"a list", []any{"conv-1"}, nil},
+		{"null", nil, nil},
+		{"an empty object", map[string]any{}, nil},
+		{"no conversation", map[string]any{"agent": "case", "account_id": "17"}, nil},
+		{"conversation is null", with("conversation_id", nil), nil},
+		{"conversation is empty", with("conversation_id", ""), nil},
+		{"conversation is a number", with("conversation_id", int64(7)), nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := probe(bg, &Invocation{Details: map[string]any{"x_ironflock_trace": c.trace}})
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("%#v, want %#v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestCallContextFromReturnsACopy(t *testing.T) {
+	f := flock(t)
+	seen := make(chan *CallContext, 1)
+	invoke := registeredHandler(t, f, func(ctx context.Context, _ *Invocation) (any, error) {
+		CallContextFrom(ctx).AccountID = "1"
+		seen <- CallContextFrom(ctx)
+		return nil, nil
+	})
+	if _, err := invoke(bg, &Invocation{Details: map[string]any{"x_ironflock_trace": testTrace}}); err != nil {
+		t.Fatal(err)
+	}
+	if c, want := recv(t, seen, "the call context"), (&CallContext{ConversationID: "conv-1", Agent: "case", AccountID: "17"}); !reflect.DeepEqual(c, want) {
+		t.Errorf("%#v, want %#v", c, want)
+	}
+}
+
+// What a handler returns is still converted when the trace is set.
+func TestATracedHandlersResultIsStillConverted(t *testing.T) {
+	f := flock(t)
+	when := time.Date(2026, 11, 30, 12, 0, 0, 0, time.FixedZone("CET", 3600))
+	invoke := registeredHandler(t, f, func(context.Context, *Invocation) (any, error) { return when, nil })
+	value, err := invoke(bg, &Invocation{Details: map[string]any{"x_ironflock_trace": testTrace}})
+	if err != nil || value != "2026-11-30T11:00:00Z" {
+		t.Errorf("%#v, %v", value, err)
 	}
 }
