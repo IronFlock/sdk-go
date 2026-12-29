@@ -279,12 +279,11 @@ func TestHTTPErrorClassification(t *testing.T) {
 // must not look like a permissions failure.
 func TestPresignUnreachable(t *testing.T) {
 	ctx := context.Background()
-	check := func(t *testing.T, err error) {
+	check := func(t *testing.T, err error, prefix, suffix string) {
 		t.Helper()
 		wantError(t, err, CodePresignUnreachable, "")
 		fe := fileError(t, err)
-		if !strings.HasPrefix(fe.Reason, "could not reach the object store directly (") ||
-			!strings.HasSuffix(fe.Reason, "); a proxy may allow only the router") {
+		if !strings.HasPrefix(fe.Reason, prefix) || !strings.HasSuffix(fe.Reason, suffix) {
 			t.Errorf("reason = %q", fe.Reason)
 		}
 		if strings.Contains(err.Error(), "secret-signature") || strings.Contains(fmt.Sprintf("%v", errors.Unwrap(err)), "secret-signature") {
@@ -303,9 +302,12 @@ func TestPresignUnreachable(t *testing.T) {
 		URIReadURL:    ok(map[string]any{"url": url}),
 	})
 	_, err := fs.Put(ctx, "big.jpg", make([]byte, 100), Namespace("frames"))
-	check(t, err)
+	// An upload the store refused half-way looks the same from here, so the
+	// message names no proxy.
+	check(t, err, "the upload to the object store ended without an answer (",
+		"); the store may have refused it, or it cannot be reached directly from here")
 	_, err = fs.Get(ctx, "big.jpg")
-	check(t, err)
+	check(t, err, "could not reach the object store directly (", "); a proxy may allow only the router")
 	if fc.count(URIStat) != 0 {
 		t.Error("stat after a failed transfer")
 	}

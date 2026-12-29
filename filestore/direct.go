@@ -97,7 +97,7 @@ func (s *FileStore) upload(ctx context.Context, t *UploadTarget, size int64, ope
 		if berr := state.err.get(); berr != nil {
 			return fmt.Errorf("filestore: read upload body: %w", berr)
 		}
-		return unreachable(err)
+		return uploadUnanswered(err)
 	}
 	defer drainClose(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
@@ -161,6 +161,17 @@ func unreachable(err error) *Error {
 	err = stripURL(err)
 	return wrapError(CodePresignUnreachable,
 		fmt.Sprintf("could not reach the object store directly (%v); a proxy may allow only the router", err), err)
+}
+
+// uploadUnanswered reports an upload that ended without an answer. Besides
+// everything unreachable covers, the store may have answered and closed the
+// connection while the body was still being sent, so the message does not name
+// a proxy as the cause.
+func uploadUnanswered(err error) *Error {
+	err = stripURL(err)
+	return wrapError(CodePresignUnreachable,
+		fmt.Sprintf("the upload to the object store ended without an answer (%v); "+
+			"the store may have refused it, or it cannot be reached directly from here", err), err)
 }
 
 // stripURL removes the *url.Error layer, which quotes the request URL.
