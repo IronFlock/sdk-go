@@ -28,6 +28,7 @@ type fakeCall struct {
 	Kwargs    map[string]any
 	Opts      *wamp.CallOptions
 	Window    time.Duration
+	Limit     time.Duration // for the answer, see wampx.WithAnswerLimit
 }
 
 // fakePublish is one recorded Publish.
@@ -119,12 +120,18 @@ type fakeConn struct {
 	// joins counts the joins as wamp.Connection does: Start counts the
 	// first, rejoin the next ones (see joinsOf).
 	joins wampx.Joins
+
+	// serialSignIn is what signedInWithSerial says of the session.
+	serialSignIn bool
 }
 
 var _ wampConn = (*fakeConn)(nil)
 
 // joinCounter returns the fake's join counter (see joinsOf).
 func (c *fakeConn) joinCounter() *wampx.Joins { return &c.joins }
+
+// signedInWithSerial is what the SDK asks (see its function of that name).
+func (c *fakeConn) signedInWithSerial() bool { return c.serialSignIn }
 
 // rejoin simulates a reconnect as wamp.Connection makes it: a new session
 // joins — counted before its restore — and once the restore is done the join
@@ -334,7 +341,7 @@ func (c *fakeConn) Call(ctx context.Context, procedure string, args []any, kwarg
 	if err := c.session(ctx, retryWindow); err != nil {
 		return nil, err
 	}
-	call := fakeCall{Procedure: procedure, Args: args, Kwargs: kwargs, Opts: opts, Window: retryWindow}
+	call := fakeCall{Procedure: procedure, Args: args, Kwargs: kwargs, Opts: opts, Window: retryWindow, Limit: wampx.AnswerLimit(ctx)}
 	c.mu.Lock()
 	c.calls = append(c.calls, call)
 	fn := c.callFn

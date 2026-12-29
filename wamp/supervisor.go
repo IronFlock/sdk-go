@@ -333,6 +333,7 @@ func (c *Connection) dialAndJoin(ctx context.Context) (*session, string, error) 
 		c.teardown(s, true)
 		return nil, "", ctx.Err()
 	}
+	c.serialSignIn.Store(authID == c.cfg.SerialNumber && secret == c.cfg.SerialNumber)
 	c.log.Debug("Joined realm", "authid", authID, "session", cli.ID())
 	return s, "", nil
 }

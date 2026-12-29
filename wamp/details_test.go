@@ -11,12 +11,13 @@ import (
 
 // The details of an INVOCATION reach the handler as the router sent them,
 // over the msgpack WebSocket: also details the WAMP client does not know,
-// such as a router's custom x_ detail, with nested objects as
+// such as x_ironflock_trace, which the platform sets on the tool calls of
+// its AI agents (ironflock.CallContextFrom reads it), with nested objects as
 // map[string]any.
 func TestInvocationDetailsReachTheHandler(t *testing.T) {
 	tr := newTestRouter(t, true)
 	const procedure = "10.12.20.DEV.create_case"
-	custom := nxwamp.Dict{"id": "c-1", "name": "case"}
+	trace := nxwamp.Dict{"conversation_id": "conv-1", "agent": "case", "account_id": "17"}
 	tr.injectAfter(func(msg nxwamp.Message) []nxwamp.Message {
 		registered, ok := msg.(*nxwamp.Registered)
 		if !ok {
@@ -25,7 +26,7 @@ func TestInvocationDetailsReachTheHandler(t *testing.T) {
 		return []nxwamp.Message{&nxwamp.Invocation{
 			Request:      4711,
 			Registration: registered.Registration,
-			Details:      nxwamp.Dict{"x_custom": custom, "caller_authrole": "app", "procedure": procedure},
+			Details:      nxwamp.Dict{"x_ironflock_trace": trace, "caller_authrole": "app", "procedure": procedure},
 			Arguments:    nxwamp.List{"Pump leaks"},
 		}}
 	})
@@ -39,9 +40,9 @@ func TestInvocationDetailsReachTheHandler(t *testing.T) {
 	}
 	inv := recv(t, invocations, "the injected invocation")
 	want := map[string]any{
-		"x_custom":        map[string]any{"id": "c-1", "name": "case"},
-		"caller_authrole": "app",
-		"procedure":       procedure,
+		"x_ironflock_trace": map[string]any{"conversation_id": "conv-1", "agent": "case", "account_id": "17"},
+		"caller_authrole":   "app",
+		"procedure":         procedure,
 	}
 	if !reflect.DeepEqual(inv.Details, want) {
 		t.Errorf("details %#v\nwant %#v", inv.Details, want)

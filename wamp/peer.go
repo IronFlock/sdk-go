@@ -580,6 +580,21 @@ func (s *session) call(ctx context.Context, procedure string, options nxwamp.Dic
 	return callOutcome(ctx, r.res, r.err)
 }
 
+// callWithin is call, which waits at most limit for the answer (0: as long as
+// ctx says) and then fails with a noAnswerError.
+func (s *session) callWithin(ctx context.Context, limit time.Duration, procedure string, options nxwamp.Dict, args nxwamp.List, kwargs nxwamp.Dict, progcb client.ProgressHandler) (*nxwamp.Result, error) {
+	if limit <= 0 {
+		return s.call(ctx, procedure, options, args, kwargs, progcb)
+	}
+	limited, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	res, err := s.call(limited, procedure, options, args, kwargs, progcb)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		return nil, &noAnswerError{limit: limit}
+	}
+	return res, err
+}
+
 // callOutcome is what a call returns once nexus has answered it with res and
 // err, or has not answered yet (both nil). Once ctx has ended, it is ctx's
 // error, whatever came in — a result that arrived just as ctx ended included,
